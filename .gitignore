@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# macOS
+.DS_Store
+
+# 本机配置：含真实 WiFi 凭据 / 本机绝对路径
+firmware/secrets.py
+.claude/launch.json
+
+# 出厂文件备份（01Studio 提供的库代码，不在本仓库分发）
+backup/
+
+# 日志
+*.log

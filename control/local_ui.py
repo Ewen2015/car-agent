@@ -1,0 +1,752 @@
+"""pyCar Tesla 座舱：浏览器访问 http://localhost:<PORT>/ ，由本机转发指令给小车。
+
+界面映射 Tesla Model 3/Y：
+  档位 P/R/N/D、车速三档、加速/回馈功率条、电池环 + 续航、自动辅助驾驶、
+  单踏板（保持模式）、哨兵模式、远光（按住亮，松手灭）、鸣笛、抬头显示。
+
+小车地址取环境变量 CAR_URL，未设置则用下面的 DEFAULT_BOARD；端口可用第一个参数覆盖。
+转发时强制绕过系统代理（环境里的 http_proxy 会把请求送到 127.0.0.1:7897，导致 502）。
+
+用法:
+    python3 control/local_ui.py                    # 默认端口 8765
+    CAR_URL=http://192.168.4.1 python3 control/local_ui.py
+"""
+import http.server
+import json
+import os
+import socketserver
+import sys
+import time
+import urllib.request
+
+DEFAULT_BOARD = 'http://192.168.31.243'   # 改成本车的 IP，或用 CAR_URL 环境变量
+BOARD = os.environ.get('CAR_URL') or DEFAULT_BOARD
+# 预览服务会通过环境变量或参数指定端口，缺省 8765
+PORT = int(os.environ.get('PORT') or (sys.argv[1] if len(sys.argv) > 1 else 8765))
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+PAGE = """<!doctype html>
+<html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pyCar · 座舱</title>
+<style>
+:root{--bg:#050709;--panel:#0a1015;--line:#16212b;--txt:#dfe8f1;--dim:#5c6f7f;
+  --cyan:#4fc3ff;--green:#2fe08a;--amber:#ffb020;--red:#ff4a5c;--ap:#3f7bff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{margin:0;overflow:hidden;color:var(--txt);
+  background:radial-gradient(120% 85% at 50% -15%,#0e1a24 0%,#06090c 52%,#04060a 100%);
+  font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+.stage{height:100%;max-width:1180px;margin:0 auto;display:flex;flex-direction:column;
+  padding:16px 20px 12px;gap:12px}
+header{display:flex;align-items:center;justify-content:space-between;gap:14px;flex:0 0 auto}
+.brand{display:flex;align-items:baseline;gap:10px}
+.brand b{font-size:15px;letter-spacing:4px;font-weight:600}
+.brand span{font-size:10.5px;letter-spacing:2.4px;color:var(--dim)}
+.topright{display:flex;align-items:center;gap:8px}
+.pill{display:flex;align-items:center;gap:7px;background:#0b1218;border:1px solid var(--line);
+  border-radius:999px;padding:6px 12px;font-size:11.5px;color:#8ea3b4;letter-spacing:.6px}
+.pill i{width:7px;height:7px;border-radius:50%;background:#3f4d59;display:block;transition:.25s}
+.pill.on i{background:var(--green);box-shadow:0 0 9px var(--green)}
+.pill.off i{background:var(--red);box-shadow:0 0 9px var(--red)}
+.clock{font-variant-numeric:tabular-nums;font-size:12px;color:var(--dim);letter-spacing:1px}
+
+.cockpit{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:168px minmax(0,1fr) 216px;gap:16px}
+.card{background:linear-gradient(180deg,#0b1218,#080d12);border:1px solid var(--line);
+  border-radius:18px;padding:14px}
+.col{display:flex;flex-direction:column;gap:12px;min-height:0}
+
+/* 档位 */
+.gear{display:flex;flex-direction:column;gap:8px;flex:1 1 auto}
+.gear button{position:relative;flex:1;min-height:0;border:1px solid var(--line);background:#080d12;
+  border-radius:14px;color:#435361;font-size:22px;font-weight:600;letter-spacing:2px;
+  font-family:inherit;cursor:pointer;transition:.15s;display:flex;align-items:center;justify-content:center}
+.gear button:hover{border-color:#26384a;color:#8ba2b4}
+.gear button.on{color:#fff;background:linear-gradient(90deg,#0e2440,#0a1624);border-color:#2f68b8;
+  box-shadow:inset 3px 0 0 var(--ap),0 0 22px rgba(63,123,255,.18)}
+.gear button.on::after{content:'';position:absolute;right:12px;width:5px;height:5px;border-radius:50%;
+  background:var(--ap);box-shadow:0 0 8px var(--ap)}
+.modes{display:grid;grid-template-columns:1fr;gap:6px}
+.modes button{border:1px solid var(--line);background:#080d12;color:#5c6f7f;border-radius:11px;
+  padding:8px 0;font-size:11.5px;letter-spacing:2px;font-family:inherit;cursor:pointer;transition:.15s}
+.modes button:hover{color:#9db2c2}
+.modes button.on{color:#eaf3fb;border-color:#2b4a66;background:linear-gradient(180deg,#13202c,#0b141c)}
+
+/* 中央 */
+.cluster{display:grid;grid-template-columns:minmax(150px,300px) minmax(0,1fr);gap:18px;
+  align-items:center;min-height:0}
+.carwrap{position:relative;height:100%;display:flex;align-items:center;justify-content:center;min-height:0}
+.car{height:min(58vh,460px);max-width:100%;overflow:visible}
+.distbadge{position:absolute;top:6%;left:50%;transform:translateX(-50%);
+  font-size:11px;letter-spacing:1.4px;color:#6f8ba1;font-variant-numeric:tabular-nums}
+.distbadge b{color:var(--cyan);font-size:15px;font-weight:600;margin-right:3px}
+.distbadge.warn b{color:var(--red)}
+.speedwrap{display:flex;flex-direction:column;gap:10px;min-width:0;justify-content:center;align-items:center;text-align:center}
+.drive{font-size:11px;letter-spacing:2.4px;color:var(--dim);height:14px}
+.speedline{display:flex;align-items:baseline;gap:8px;justify-content:center}
+.spd{font-size:clamp(56px,9.4vw,104px);font-weight:200;line-height:.9;letter-spacing:-3px;
+  font-variant-numeric:tabular-nums;transition:color .3s,text-shadow .3s;color:#c9d7e4}
+.spd.run{color:#fff;text-shadow:0 0 34px rgba(79,195,255,.35)}
+.unit{font-size:13px;color:var(--dim);letter-spacing:2px}
+.pw{position:relative;width:100%;max-width:420px;height:7px;border-radius:4px;background:#0d151c;border:1px solid #131d26;overflow:hidden}
+.pw:before{content:'';position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:#22303d}
+.pw i{position:absolute;top:0;bottom:0;left:50%;width:0%;border-radius:4px;transition:width .18s,background .2s;
+  background:linear-gradient(90deg,rgba(47,224,138,.6),var(--green))}
+.pw.regen i{background:linear-gradient(90deg,rgba(255,176,32,.6),var(--amber))}
+.pwlabel{display:flex;justify-content:space-between;width:100%;max-width:420px;font-size:9.5px;letter-spacing:1.6px;color:#3f4f5d}
+.apstate{font-size:11.5px;letter-spacing:1.6px;color:var(--dim);height:16px;display:flex;align-items:center;justify-content:center;gap:7px}
+.apstate.on{color:var(--ap)}
+.apstate.wait{color:var(--amber)}
+.apstate .lane{display:inline-flex;gap:3px}
+.apstate .lane b{display:block;width:2px;height:12px;border-radius:2px;background:currentColor;opacity:.8}
+
+/* 右侧 */
+.batt{display:flex;flex-direction:column;align-items:center;gap:8px}
+.ring{position:relative;width:104px;height:104px}
+.ring svg{transform:rotate(-90deg);display:block}
+.ring .num{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+.ring .num b{font-size:26px;font-weight:500;font-variant-numeric:tabular-nums;line-height:1}
+.ring .num span{font-size:9px;letter-spacing:2px;color:var(--dim);margin-top:2px}
+.rng{font-size:11px;color:#7e93a5;letter-spacing:1px}
+.rng b{color:#cfdde8;font-weight:600;font-variant-numeric:tabular-nums}
+.toggles{display:flex;flex-direction:column;gap:7px}
+.tile{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:11px;
+  border:1px solid #131d26;background:#070c11;cursor:pointer;transition:.15s;user-select:none}
+.tile:hover{border-color:#233343}
+.tile i{width:8px;height:8px;border-radius:50%;background:#394754;flex:0 0 auto;transition:.2s}
+.tile b{font-size:11.5px;font-weight:500;color:#8ea3b4;letter-spacing:.6px;flex:1}
+.tile kbd{font-family:inherit;font-size:9.5px;color:#3f4f5d;border:1px solid #1d2833;
+  border-radius:5px;padding:1px 5px}
+.tile.on{border-color:#22384f;background:#0b1620}
+.tile.on i{background:var(--green);box-shadow:0 0 9px var(--green)}
+.tile.on b{color:#dce8f2}
+.tile.ap.on{border-color:#274a86;background:#0a1426}
+.tile.ap.on i{background:var(--ap);box-shadow:0 0 9px var(--ap)}
+.meta{margin-top:auto;font-size:10.5px;line-height:1.8;color:#4c5e6d;letter-spacing:.4px}
+.meta b{color:#8ba0b1;font-weight:500;font-variant-numeric:tabular-nums}
+
+/* 底部 */
+footer{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:12px}
+.actions{display:flex;gap:8px}
+.act{display:flex;flex-direction:column;align-items:center;gap:2px;min-width:66px;padding:8px 12px;
+  border:1px solid var(--line);background:#080d12;color:#9db2c2;border-radius:12px;
+  font-family:inherit;font-size:12px;cursor:pointer;transition:.12s;letter-spacing:1px}
+.act small{font-size:9px;color:#42525f;letter-spacing:1px}
+.act:hover{border-color:#2a3c4d;color:#dbe7f1}
+.act.hot{background:linear-gradient(180deg,#123049,#0c2033);border-color:#3a7fc4;color:#eaf6ff}
+.act.beam.hot{background:radial-gradient(circle at 50% 0%,#2c4a66,#0d1b27);border-color:#bfe4ff;
+  box-shadow:0 0 26px rgba(191,228,255,.35)}
+.act.beam.hot small{color:#9dc9e6}
+.keys{font-size:10px;color:#42525f;letter-spacing:1px;text-align:right;line-height:1.9}
+.keys b{color:#7e93a5;font-weight:600}
+body.alert{animation:alarm .42s ease-in-out 3}
+@keyframes alarm{0%,100%{box-shadow:inset 0 0 0 0 rgba(255,60,80,0)}50%{box-shadow:inset 0 0 150px 26px rgba(255,60,80,.5)}}
+.toast{position:fixed;left:50%;bottom:86px;transform:translate(-50%,14px);opacity:0;
+  background:#0d1720;border:1px solid #23384c;border-radius:12px;padding:9px 16px;
+  font-size:12px;color:#cfe3f2;letter-spacing:1px;transition:.25s;pointer-events:none;z-index:60}
+.toast.on{opacity:1;transform:translate(-50%,0)}
+.toast.err{border-color:#5c2430;color:#ffb3bb}
+
+/* 抬头显示 */
+body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
+#hud{position:fixed;inset:0;z-index:50;display:none;overflow:hidden;cursor:pointer;
+  background:radial-gradient(120% 90% at 50% 28%,rgba(8,16,24,.9),rgba(2,5,8,.985))}
+#hud.on{display:block}
+#hud .horizon{position:absolute;left:0;right:0;top:62%;height:1px;
+  background:linear-gradient(90deg,transparent,rgba(120,190,235,.3),transparent)}
+#hud .glass{position:absolute;inset:0;pointer-events:none;
+  background:linear-gradient(112deg,rgba(255,255,255,.055) 0%,rgba(255,255,255,0) 34%,
+  rgba(255,255,255,.03) 62%,rgba(255,255,255,0) 100%)}
+#hud .scan{position:absolute;inset:0;opacity:.16;
+  background:repeating-linear-gradient(180deg,rgba(140,200,240,.22) 0 1px,transparent 1px 4px)}
+#hud .proj{position:absolute;left:50%;top:34%;transform:translateX(-50%) perspective(1000px) rotateX(11deg);
+  text-align:center;color:#d6f0ff;font-variant-numeric:tabular-nums}
+#hud .hudspeed{position:relative;display:flex;align-items:baseline;justify-content:center;gap:10px}
+#hud .hudghost{position:absolute;left:0;right:0;top:92%;font-size:clamp(90px,17vw,190px);
+  font-weight:100;line-height:.86;letter-spacing:-8px;opacity:.075;filter:blur(2.5px);
+  transform:scaleY(-.5);transform-origin:top;pointer-events:none;color:#9ed7ff}
+#hud .hudspeed b{font-size:clamp(90px,17vw,190px);font-weight:100;line-height:.86;letter-spacing:-8px;
+  text-shadow:0 0 26px rgba(120,205,255,.55),0 0 90px rgba(70,150,255,.28)}
+#hud .hudspeed span{font-size:14px;letter-spacing:4px;color:#7fb6d8}
+#hud .hudrow{display:flex;align-items:center;justify-content:center;gap:26px;margin-top:8px;
+  font-size:12px;letter-spacing:3px;color:#8fc4e2;text-shadow:0 0 14px rgba(90,180,255,.4)}
+#hud .hudgear{font-size:26px;letter-spacing:10px;color:#b7e0fa;margin-bottom:8px;
+  text-shadow:0 0 22px rgba(90,180,255,.6)}
+#hud .hudap{margin-top:14px;font-size:12px;letter-spacing:5px;color:#6f9fc4;opacity:0;transition:.3s}
+#hud .hudap.on{opacity:1;color:#6ea8ff;text-shadow:0 0 18px rgba(70,120,255,.7)}
+#hud .hudap.wait{opacity:1;color:#ffcf7a;text-shadow:0 0 18px rgba(255,170,40,.6)}
+#hud .beamflag{margin-top:10px;font-size:11px;letter-spacing:4px;color:#dff2ff;opacity:0;transition:.2s}
+#hud .beamflag.on{opacity:1;text-shadow:0 0 22px #bfe4ff}
+
+@media (max-width:880px){
+  body{overflow:hidden}
+  .stage{padding:12px 14px 10px;gap:9px}
+  .cockpit{grid-template-columns:1fr;grid-template-rows:auto minmax(0,1fr) auto;gap:10px}
+  .col.left{flex-direction:row;gap:8px}
+  .gear{flex-direction:row;gap:6px}
+  .gear button{flex:1;min-height:42px;font-size:17px;border-radius:11px;letter-spacing:1px}
+  .gear button.on::after{display:none}
+  .modes{grid-template-columns:repeat(3,1fr);gap:6px;flex:0 0 auto;width:44%}
+  .modes button{padding:0;font-size:10.5px;letter-spacing:1px;border-radius:10px}
+  .cluster{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) auto;gap:4px;justify-items:center}
+  .carwrap{width:100%;height:100%;min-height:0}
+  .car{height:100%;width:100%;max-height:none;max-width:100%}
+  .distbadge{top:2%;font-size:10.5px}
+  .distbadge b{font-size:14px}
+  .spd{font-size:clamp(54px,17vw,132px);letter-spacing:-3px}
+  .unit{font-size:11px;letter-spacing:1px}
+  .speedwrap{gap:7px;width:100%;align-items:stretch}
+  .pw,.pwlabel{max-width:none}
+  .speedline{justify-content:center}
+  .apstate{justify-content:center;font-size:10px;letter-spacing:1px;height:14px}
+  .drive{font-size:10px;letter-spacing:1.6px;height:12px;text-align:center}
+  .col.right{flex-direction:row;gap:8px;align-items:stretch}
+  .card{border-radius:14px}
+  .card.batt{flex:0 0 auto;flex-direction:row;gap:10px;padding:8px 12px;align-items:center}
+  .ring{width:58px;height:58px;flex:0 0 auto}
+  .ring svg{width:58px;height:58px}
+  .ring .num b{font-size:16px}
+  .ring .num span{display:none}
+  .rng{font-size:10px;white-space:nowrap}
+  .card.toggles{flex:1 1 auto;flex-direction:row;gap:6px;padding:8px;min-width:0}
+  .tile{flex:1 1 0;flex-direction:column;gap:3px;padding:6px 3px;text-align:center;min-width:0}
+  .tile b{font-size:9.5px;letter-spacing:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:0 0 auto}
+  .tile kbd{display:none}
+  .card.meta{display:none}
+  footer{flex-direction:column;align-items:stretch;gap:8px}
+  .actions{justify-content:center}
+  .keys{display:none}
+  .toast{bottom:74px}
+}
+</style></head><body>
+<div class="stage">
+  <header>
+    <div class="brand"><b>pyCar</b><span>COCKPIT</span></div>
+    <div class="topright">
+      <div class="pill" id="link"><i></i><span id="linktxt">连接中</span></div>
+      <div class="pill" id="aplink"><i></i><span id="aplinktxt">手动</span></div>
+      <div class="clock" id="clock">--:--</div>
+    </div>
+  </header>
+
+  <div class="cockpit">
+    <div class="col left">
+      <div class="gear" id="gear">
+        <button data-g="P">P</button>
+        <button data-g="R">R</button>
+        <button data-g="N">N</button>
+        <button data-g="D" class="on">D</button>
+      </div>
+      <div class="modes" id="modes">
+        <button data-v="1">舒适</button>
+        <button data-v="2" class="on">标准</button>
+        <button data-v="3">极速</button>
+      </div>
+    </div>
+
+    <div class="cluster">
+      <div class="carwrap">
+        <div class="distbadge" id="distbadge"><b>--</b>CM</div>
+        <svg class="car" viewBox="0 0 240 340" aria-label="小车">
+          <defs>
+            <linearGradient id="bodyG" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#1c2c39"/><stop offset=".55" stop-color="#101a24"/>
+              <stop offset="1" stop-color="#0a1117"/>
+            </linearGradient>
+            <radialGradient id="beamG">
+              <stop offset="0" stop-color="#d7efff" stop-opacity=".5"/>
+              <stop offset="1" stop-color="#d7efff" stop-opacity="0"/>
+            </radialGradient>
+          </defs>
+          <g id="beams" opacity="0">
+            <path d="M86 76 L28 2 L120 34 Z" fill="url(#beamG)"/>
+            <path d="M154 76 L212 2 L120 34 Z" fill="url(#beamG)"/>
+          </g>
+          <g id="radar" fill="none" stroke="#4fc3ff" stroke-width="1.6" stroke-linecap="round">
+            <path id="a1" d="M54 72 Q120 -16 186 72" opacity=".12"/>
+            <path id="a2" d="M72 78 Q120 14 168 78" opacity=".12"/>
+            <path id="a3" d="M90 84 Q120 44 150 84" opacity=".12"/>
+          </g>
+          <ellipse cx="120" cy="300" rx="70" ry="11" fill="#000" opacity=".55"/>
+          <rect x="58" y="64" width="124" height="240" rx="50" fill="url(#bodyG)" stroke="#23323f" stroke-width="1.4"/>
+          <path d="M74 124 Q120 102 166 124 L159 150 Q120 136 81 150 Z" fill="#081016" opacity=".92"/>
+          <path d="M80 230 Q120 244 160 230 L164 252 Q120 266 76 252 Z" fill="#081016" opacity=".65"/>
+          <rect x="76" y="70" width="19" height="7" rx="3.5" fill="#bfe4ff" opacity=".92"/>
+          <rect x="145" y="70" width="19" height="7" rx="3.5" fill="#bfe4ff" opacity=".92"/>
+          <g id="brake" opacity="0"><rect x="84" y="288" width="72" height="6" rx="3" fill="#ff3b4e"/></g>
+          <g fill="#1f2d38">
+            <rect x="41" y="106" width="16" height="46" rx="7"/>
+            <rect x="183" y="106" width="16" height="46" rx="7"/>
+            <rect x="41" y="220" width="16" height="46" rx="7"/>
+            <rect x="183" y="220" width="16" height="46" rx="7"/>
+          </g>
+          <g id="sensors" fill="#2c3b47">
+            <circle cx="88" cy="94" r="3.1"/><circle cx="104" cy="94" r="3.1"/>
+            <circle cx="120" cy="94" r="3.1"/><circle cx="136" cy="94" r="3.1"/>
+            <circle cx="152" cy="94" r="3.1"/>
+          </g>
+        </svg>
+      </div>
+
+      <div class="speedwrap">
+        <div class="drive" id="drive">驻车</div>
+        <div class="speedline"><span class="spd" id="spd">0</span><span class="unit">CM/S</span></div>
+        <div class="pw" id="pw"><i id="pwi"></i></div>
+        <div class="pwlabel"><span>回馈</span><span>加速</span></div>
+        <div class="apstate" id="apstate"><span class="lane"><b></b><b></b></span><span id="aptxt">手动驾驶</span></div>
+      </div>
+    </div>
+
+    <div class="col right">
+      <div class="card batt">
+        <div class="ring">
+          <svg width="104" height="104" viewBox="0 0 104 104">
+            <circle cx="52" cy="52" r="45" fill="none" stroke="#111c25" stroke-width="7"/>
+            <circle id="ringbar" cx="52" cy="52" r="45" fill="none" stroke="#2fe08a" stroke-width="7"
+              stroke-linecap="round" stroke-dasharray="282.7" stroke-dashoffset="0" style="transition:.5s"/>
+          </svg>
+          <div class="num"><b id="pct">--</b><span>BATTERY</span></div>
+        </div>
+        <div class="rng">续航 ≈ <b id="rng">--</b> m</div>
+      </div>
+
+      <div class="card toggles">
+        <div class="tile ap on" data-t="autopilot"><i></i><b>自动辅助驾驶</b><kbd>P</kbd></div>
+        <div class="tile on" data-t="onepedal"><i></i><b>单踏板保持</b><kbd>O</kbd></div>
+        <div class="tile" data-t="sentry"><i></i><b>哨兵模式</b><kbd>G</kbd></div>
+      </div>
+
+      <div class="card meta" id="meta">正在读取车辆状态…</div>
+    </div>
+  </div>
+
+  <footer>
+    <div class="actions">
+      <button class="act beam" id="btnbeam">远光<small>按住 F</small></button>
+      <button class="act" id="btnhorn">鸣笛<small>J</small></button>
+      <button class="act" id="btnlight">车灯<small>L</small></button>
+      <button class="act" id="btnhud">抬头显示<small>H</small></button>
+    </div>
+    <div class="keys">
+      <b>W/S</b> 前进后退　<b>A/D</b> 转向　<b>Q/E</b> 斜向　<b>空格</b> 制动　<b>F</b> 远光<br>
+      <b>P</b> 辅助驾驶　<b>O</b> 单踏板　<b>G</b> 哨兵　<b>1/2/3</b> 车速　<b>H</b> 抬头显示
+    </div>
+  </footer>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<div id="hud">
+  <div class="glass"></div>
+  <div class="scan"></div>
+  <div class="horizon"></div>
+  <div class="proj">
+    <div class="hudgear" id="hudgear">D</div>
+    <div class="hudspeed"><b id="hudspd">0</b><span>CM/S</span><div class="hudghost" id="hudghost">0</div></div>
+    <div class="hudrow">
+      <span id="hudbatt">--%</span>
+      <span id="huddist">-- CM</span>
+      <span id="hudmode">标准</span>
+    </div>
+    <div class="hudap" id="hudap">AUTOPILOT</div>
+    <div class="beamflag" id="hudbeam">HIGH BEAM</div>
+  </div>
+</div>
+
+<script>
+var $ = function(id){ return document.getElementById(id); };
+var spdEl=$('spd'), pwi=$('pwi'), pwEl=$('pw'), link=$('link'), linktxt=$('linktxt');
+var aplink=$('aplink'), aplinktxt=$('aplinktxt');
+var toastEl=$('toast'), toastTimer=null;
+
+var NAME={f:'前进',b:'后退',l:'左转',r:'右转',fl:'左前',fr:'右前',on:'车灯开',off:'车灯关',
+          none:'停止',stop:'制动',horn:'鸣笛',hb:'远光灯',hboff:'远光关'};
+var GEARNAME={P:'驻车',R:'倒车',N:'空挡',D:'行驶'};
+var MODENAME={1:'舒适',2:'标准',3:'极速'};
+
+/* ===== 指令队列：同一时刻只有一个请求在飞，松手的「停」不会被旧指令盖掉 ===== */
+var want=null, busy=false;
+function pump(){
+  if(busy||want===null) return;
+  var c=want; want=null; busy=true;
+  fetch('/m/'+c,{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    busy=false;
+    if(!d.ok){ toast(d.msg||'连不上小车',true); }
+    else if(d.msg.indexOf('障碍')>=0||d.msg.indexOf('等待')>=0){ toast(d.msg,true); if(d.msg.indexOf('障碍')>=0) sirenOnce(); }
+    else if(NAME[c] && d.msg!==NAME[c] && d.msg!=='回馈滑行' && d.msg!=='停止'){ toast(d.msg); }
+    pump();
+  }).catch(function(){ busy=false; link.className='pill off'; linktxt.textContent='离线'; pump(); });
+}
+function command(c){ want=c; pump(); }
+
+/* 远光单独一条通道：它不能挤掉正在按住的行车指令 */
+var hbBusy=false, hbWant=null;
+function hbPump(){
+  if(hbBusy||hbWant===null) return;
+  var c=hbWant; hbWant=null; hbBusy=true;
+  fetch('/m/'+c,{cache:'no-store'}).then(function(){ hbBusy=false; hbPump(); })
+    .catch(function(){ hbBusy=false; hbPump(); });
+}
+function hbSend(c){ hbWant=c; hbPump(); }
+
+function toast(msg,err){
+  toastEl.textContent=msg;
+  toastEl.className='toast on'+(err?' err':'');
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(function(){ toastEl.className='toast'+(err?' err':''); },2200);
+}
+
+/* ===== 键盘 ===== */
+var KEYMAP={w:'f',arrowup:'f',s:'b',arrowdown:'b',a:'l',arrowleft:'l',d:'r',arrowright:'r',
+            q:'fl',e:'fr',' ':'stop',x:'stop'};
+var held=null, keepTimer=null, beamHeld=false;
+
+function press(c){
+  if(!c) return;
+  audioInit();
+  if(held===c) return;
+  held=c;
+  command(c);
+  clearInterval(keepTimer);
+  // 心跳：板子 1200ms 收不到新指令会自动停车，所以每 500ms 续一次
+  keepTimer=setInterval(function(){ if(held) command(held); },500);
+}
+function release(){
+  if(!held) return;
+  held=null; clearInterval(keepTimer);
+  command('none');
+}
+
+function setBeam(on){
+  if(beamHeld===on) return;
+  beamHeld=on;
+  hbSend(on?'hb':'hboff');
+  $('btnbeam').classList.toggle('hot',on);
+  $('hudbeam').classList.toggle('on',on);
+}
+
+document.addEventListener('keydown',function(e){
+  var k=e.key.toLowerCase();
+  if(e.repeat) return;
+  if(KEYMAP[k]!==undefined){ e.preventDefault(); press(KEYMAP[k]); return; }
+  if(k==='f'){ e.preventDefault(); setBeam(true); return; }
+  if(k==='j'){ e.preventDefault(); command('horn'); return; }
+  if(k==='l'){ e.preventDefault(); command('on'); return; }
+  if(k==='k'){ e.preventDefault(); command('off'); return; }
+  if(k==='h'){ e.preventDefault(); toggleHud(); return; }
+  if(k==='p'){ e.preventDefault(); toggle('autopilot'); return; }
+  if(k==='o'){ e.preventDefault(); toggle('onepedal'); return; }
+  if(k==='g'){ e.preventDefault(); toggle('sentry'); return; }
+  if(k==='1'||k==='2'||k==='3'){ e.preventDefault(); setMode(parseInt(k,10)); return; }
+});
+document.addEventListener('keyup',function(e){
+  var k=e.key.toLowerCase();
+  if(KEYMAP[k]!==undefined){ e.preventDefault(); if(KEYMAP[k]===held) release(); }
+  else if(k==='f'){ e.preventDefault(); setBeam(false); }
+});
+window.addEventListener('blur',function(){ release(); setBeam(false); });
+
+/* ===== 报警：板子没有蜂鸣器，声音和红闪都由电脑这边发出 ===== */
+var ac=null,lastSiren=0,prevAlert=0;
+function audioInit(){
+  try{
+    if(!ac) ac=new (window.AudioContext||window.webkitAudioContext)();
+    if(ac&&ac.state==='suspended') ac.resume();
+  }catch(e){ ac=null; }
+}
+function siren(){
+  audioInit(); if(!ac) return;
+  var t=ac.currentTime;
+  for(var i=0;i<3;i++){
+    var o=ac.createOscillator(), g=ac.createGain();
+    o.type='square';
+    o.frequency.setValueAtTime(900,t+i*0.42);
+    o.frequency.setValueAtTime(640,t+i*0.42+0.21);
+    g.gain.setValueAtTime(0.0001,t+i*0.42);
+    g.gain.exponentialRampToValueAtTime(0.14,t+i*0.42+0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001,t+i*0.42+0.4);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t+i*0.42); o.stop(t+i*0.42+0.42);
+  }
+  document.body.classList.add('alert');
+  setTimeout(function(){ document.body.classList.remove('alert'); },1400);
+}
+function sirenOnce(){
+  var n=Date.now();
+  if(n-lastSiren<2500) return;
+  lastSiren=n; siren();
+}
+
+/* ===== 抬头显示 ===== */
+var hudOn=false;
+function toggleHud(){
+  hudOn=!hudOn;
+  $('hud').classList.toggle('on',hudOn);
+  document.body.classList.toggle('hudon',hudOn);
+  $('btnhud').classList.toggle('hot',hudOn);
+  if(hudOn) toast('抬头显示：按 H 或点按风挡退出');
+}
+$('hud').addEventListener('click',function(){ if(hudOn) toggleHud(); });
+
+/* ===== 控件联动 ===== */
+function toggle(name){
+  var el=document.querySelector('.tile[data-t="'+name+'"]');
+  var on=!el.classList.contains('on');
+  fetch('/t/'+name+'/'+(on?1:0),{cache:'no-store'}).then(function(r){return r.text();})
+    .then(function(t){ el.classList.toggle('on',on); toast(t); })
+    .catch(function(){ toast('连不上小车',true); });
+}
+function setMode(m){
+  fetch('/v/'+m,{cache:'no-store'}).then(function(r){return r.text();})
+    .then(function(t){
+      document.querySelectorAll('#modes button').forEach(function(b){
+        b.classList.toggle('on', parseInt(b.dataset.v,10)===m);
+      });
+      toast(t);
+    }).catch(function(){ toast('连不上小车',true); });
+}
+function setGear(g){
+  fetch('/g/'+g,{cache:'no-store'}).then(function(r){return r.text();})
+    .then(function(t){ toast(t); }).catch(function(){ toast('连不上小车',true); });
+}
+
+document.querySelectorAll('#gear button').forEach(function(b){
+  b.addEventListener('click',function(){ setGear(b.dataset.g); });
+});
+document.querySelectorAll('#modes button').forEach(function(b){
+  b.addEventListener('click',function(){ setMode(parseInt(b.dataset.v,10)); });
+});
+document.querySelectorAll('.tile').forEach(function(b){
+  b.addEventListener('click',function(){ toggle(b.dataset.t); });
+});
+$('btnhorn').addEventListener('click',function(){ audioInit(); command('horn'); });
+$('btnlight').addEventListener('click',function(){
+  var on=$('btnlight').classList.toggle('hot');
+  command(on?'on':'off');
+  toast(on?'车灯开':'车灯关');
+});
+$('btnhud').addEventListener('click',toggleHud);
+$('btnbeam').addEventListener('mousedown',function(){ setBeam(true); });
+$('btnbeam').addEventListener('mouseup',function(){ setBeam(false); });
+$('btnbeam').addEventListener('mouseleave',function(){ setBeam(false); });
+$('btnbeam').addEventListener('touchstart',function(e){ e.preventDefault(); setBeam(true); },{passive:false});
+$('btnbeam').addEventListener('touchend',function(e){ e.preventDefault(); setBeam(false); },{passive:false});
+
+/* ===== 状态轮询 ===== */
+var S={}, prevSpeed=0, prevDuty=0;
+var RING=282.7;
+
+function setOnline(ok){
+  link.className='pill '+(ok?'on':'off');
+  linktxt.textContent=ok?'在线':'离线';
+}
+
+function render(d){
+  S=d;
+  // 车速
+  var v=d.speed||0;
+  spdEl.textContent=v;
+  spdEl.className=v>3?'spd run':'spd';
+  $('hudspd').textContent=v;
+  $('hudghost').textContent=v;
+
+  // 功率条：占空比占满，减速/回馈时变成琥珀色
+  var duty=d.duty||0, tgt=d.target||0;
+  var regen = tgt < duty;
+  var w = Math.max(0, Math.min(100, duty/1023*100));
+  pwi.style.width = (w/2)+'%';            // 中线在 50%，一半是最大
+  pwi.style.left = regen ? (50-w/2)+'%' : '50%';
+  pwEl.classList.toggle('regen', regen);
+
+  // 档位 / 车速档
+  document.querySelectorAll('#gear button').forEach(function(b){
+    b.classList.toggle('on', b.dataset.g===d.gear);
+  });
+  document.querySelectorAll('#modes button').forEach(function(b){
+    b.classList.toggle('on', parseInt(b.dataset.v,10)===d.mode);
+  });
+  $('drive').textContent = (GEARNAME[d.gear]||'驻车') + ' · ' + (MODENAME[d.mode]||'标准');
+
+  // 自动辅助驾驶状态
+  var ap=!!d.au, wait=!!d.wait;
+  aplink.className='pill '+(ap?'on':'');
+  aplinktxt.textContent = wait?'避障等待':(ap?'辅助驾驶':'手动');
+  var apst=$('apstate');
+  apst.className='apstate'+(wait?' wait':(ap?' on':''));
+  $('aptxt').textContent = wait?'自动辅助驾驶 · 等待让行':(ap?'自动辅助驾驶已激活':'手动驾驶');
+  var hudap=$('hudap');
+  hudap.className='hudap'+(wait?' wait':(ap?' on':''));
+  hudap.textContent = wait?'AUTOPILOT · HOLD':'AUTOPILOT';
+
+  // 电池环
+  var pct=d.batt;
+  if(pct===undefined){ pct=0; }
+  var col = pct>50?'#2fe08a':(pct>20?'#ffb020':'#ff4a5c');
+  $('ringbar').style.stroke=col;
+  $('ringbar').style.strokeDashoffset = RING*(1-Math.max(0,Math.min(100,pct))/100);
+  $('pct').textContent = pct;
+  $('rng').textContent = d.range>0 ? d.range : '--';
+  $('hudbatt').textContent = pct+'%';
+
+  // 距离 / 雷达
+  var dist=d.dist||0;
+  var badge=$('distbadge');
+  $('huddist').textContent = dist>0 ? dist+' CM' : '前方开阔';
+  if(dist>0){
+    badge.innerHTML='<b>'+dist+'</b>CM';
+    badge.classList.toggle('warn', dist<25);
+    var near=Math.max(0,Math.min(1,(140-dist)/140));
+    $('a1').setAttribute('opacity',(0.10+near*0.55).toFixed(2));
+    $('a2').setAttribute('opacity',(0.10+near*0.7).toFixed(2));
+    $('a3').setAttribute('opacity',(0.12+near*0.85).toFixed(2));
+  }else{
+    // 无回波 = 量程内没有障碍物
+    badge.textContent='前方开阔';
+    badge.classList.remove('warn');
+    ['a1','a2','a3'].forEach(function(id){ $(id).setAttribute('opacity','.08'); });
+  }
+
+  // 五路光电：白底读 1、压到黑线读 0，所以「0」才是有效信号，亮绿显示
+  var sens=d.sens||[];
+  var distinct = sens.length===5 && sens.indexOf(0)>=0;
+  document.querySelectorAll('#sensors circle').forEach(function(c,i){
+    var on = distinct && sens[i]===0;
+    c.setAttribute('fill', on?'#2fe08a':'#24323d');
+    c.setAttribute('r', on?'3.8':'3.0');
+  });
+
+  // 车灯 / 刹车灯
+  var light=!!d.light;
+  $('beams').setAttribute('opacity', light?'1':'0');
+  $('btnlight').classList.toggle('hot', light);
+  $('brake').setAttribute('opacity', (regen && v>0) ? '1' : (v>0?'0.35':'0'));
+
+  // 开关瓦片
+  document.querySelector('.tile[data-t="autopilot"]').classList.toggle('on', ap);
+  document.querySelector('.tile[data-t="onepedal"]').classList.toggle('on', !!d.onepedal);
+  document.querySelector('.tile[data-t="sentry"]').classList.toggle('on', !!d.sentry);
+
+  // 抬头显示补充
+  $('hudgear').textContent = d.gear||'P';
+  $('hudmode').textContent = MODENAME[d.mode]||'标准';
+
+  // 报警
+  if(d.alert && !prevAlert) sirenOnce();
+  prevAlert=d.alert;
+
+  // 底部信息
+  var parts=[];
+  parts.push('信号 <b>'+d.rssi+'</b> dBm');
+  parts.push('延迟 <b>'+d.rtt+'</b> ms');
+  parts.push('里程 <b>'+d.odo+'</b> m');
+  parts.push('本次 <b>'+d.used_mah+'</b> mAh');
+  if(d.sentry) parts.push('哨兵触发 <b>'+d.hits+'</b> 次');
+  parts.push('复位 <b>'+d.reset+'</b>');
+  $('meta').innerHTML = parts.join('<br>');
+  prevSpeed=v; prevDuty=duty;
+}
+
+function offline(){
+  setOnline(false);
+  linktxt.textContent='离线';
+  $('meta').textContent='连不上小车，检查它是否通电且在同一 WiFi';
+}
+
+function poll(){
+  fetch('/status',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.online){ setOnline(false); offline(); }
+    else { setOnline(true); render(d); }
+  }).catch(offline).then(function(){ setTimeout(poll,380); });
+}
+function tickClock(){
+  var n=new Date();
+  $('clock').textContent=('0'+n.getHours()).slice(-2)+':'+('0'+n.getMinutes()).slice(-2);
+}
+tickClock(); setInterval(tickClock,20000);
+poll();
+</script>
+</body></html>"""
+
+ERROR_PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>pyCar 未连接</title>
+<style>
+body{margin:0;background:#0b1015;color:#dfe8f1;font-family:-apple-system,sans-serif;
+display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;gap:12px}
+h1{font-size:18px;color:#ff8a8a;margin:0}
+p{font-size:13px;color:#8fa3b5;max-width:520px;text-align:center;line-height:1.6;margin:0}
+a{color:#7fd1ff;font-size:14px;text-decoration:none}
+</style></head><body>
+<h1>连不上小车</h1>
+<p>__ERR__</p>
+<p>小车地址：__BOARD__<br>确认小车通电、和电脑在同一网络后刷新本页。</p>
+<a href="/">重试</a>
+</body></html>"""
+
+
+def fetch_board(path, timeout=6):
+    t0 = time.time()
+    with _opener.open(BOARD + path, timeout=timeout) as resp:
+        body = resp.read()
+    return body, int((time.time() - t0) * 1000)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.0'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype='text/html; charset=utf-8'):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        path = self.path.split('?')[0]
+        if path == '/favicon.ico':
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == '/':
+            self._send(200, PAGE)
+            return
+        if path == '/status':
+            try:
+                body, ms = fetch_board('/status')
+                data = json.loads(body.decode())
+                data['online'] = True
+                data['rtt'] = ms
+            except Exception as exc:
+                data = {'online': False, 'err': str(exc)}
+            self._send(200, json.dumps(data), 'application/json; charset=utf-8')
+            return
+        # /m/ 持续运动  /c/ 定长脉冲  /g/ 档位  /t/ 开关  /v/ 车速档
+        prefixes = ('/c/', '/m/', '/g/', '/t/', '/v/')
+        if any(path.startswith(p) for p in prefixes):
+            try:
+                body, ms = fetch_board(path)
+                data = {'ok': True, 'msg': body.decode('utf-8', 'replace'), 'ms': ms}
+            except Exception as exc:
+                data = {'ok': False, 'msg': '连不上小车'}
+                print('cmd %s failed: %r' % (path, exc))
+            self._send(200, json.dumps(data), 'application/json; charset=utf-8')
+            return
+        self._send(404, ERROR_PAGE.replace('__ERR__', '404').replace('__BOARD__', BOARD))
+
+
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == '__main__':
+    print('local UI on http://localhost:%d/ -> %s' % (PORT, BOARD))
+    with Server(('127.0.0.1', PORT), Handler) as srv:
+        srv.serve_forever()

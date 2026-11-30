@@ -1,0 +1,41 @@
+import time
+from machine import Pin, SoftI2C
+from ssd1306 import SSD1306_I2C
+from car import CAR
+
+print('init')
+car = CAR()
+car.stop()
+car.light_off()
+i2c = SoftI2C(sda=Pin(25), scl=Pin(23))
+oled = SSD1306_I2C(128, 64, i2c, addr=0x3c)
+print('oled ok')
+oled.fill(0)
+oled.text('diag', 0, 0)
+oled.show()
+print('draw ok')
+
+for i in range(3):
+    print('lap', i)
+    car.turn_left(1)
+    print(' tl set')
+    car.light_on()
+    time.sleep_ms(60)
+    car.light_off()
+    time.sleep_ms(60)
+    print(' strobe1 done')
+    time.sleep_ms(180)
+    car.stop()
+    print(' stopped')
+    time.sleep_ms(120)
+    car.turn_right(1)
+    print(' tr set')
+    car.light_on()
+    time.sleep_ms(60)
+    car.light_off()
+    time.sleep_ms(60)
+    print(' strobe2 done')
+    time.sleep_ms(180)
+    car.stop()
+    time.sleep_ms(120)
+print('dance done')
