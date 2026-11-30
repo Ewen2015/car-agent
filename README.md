@@ -8,6 +8,8 @@
 
 *English: a demo for a car agent — a teleop + safety platform for a MicroPython ESP32 car, with a deliberately small HTTP API designed to become an LLM tool interface.*
 
+![座舱界面](docs/assets/cockpit.jpg)
+
 ---
 
 ## 演示里已经有的
