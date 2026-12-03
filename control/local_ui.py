@@ -713,6 +713,7 @@ function toggle(name){
     .then(function(d){
       if(!d.ok){ toast(d.msg||'连不上小车',true); return; }
       el.classList.toggle('on',on);
+      if(name==='line') lineBusy=on;   // 手动关掉不算「丢线结束」
       if(on && name==='line') toast('巡线已开：把车头放到线上');
       else if(on && name==='cliff') toast('桌边保护已开：地面浅色时生效');
       else toast(d.msg);
@@ -756,7 +757,7 @@ $('btnbeam').addEventListener('touchstart',function(e){ e.preventDefault(); setB
 $('btnbeam').addEventListener('touchend',function(e){ e.preventDefault(); setBeam(false); },{passive:false});
 
 /* ===== 状态轮询 ===== */
-var S={}, prevSpeed=0, prevDuty=0, prevCliff=false;
+var S={}, prevSpeed=0, prevDuty=0, prevCliff=false, lineBusy=false;
 var RING=282.7;
 
 function setOnline(ok){
@@ -858,6 +859,9 @@ function render(d){
   document.querySelector('.tile[data-t="cliff"]').classList.toggle('alert', !!d.cliff);
   if(d.cliff && !prevCliff) toast('桌边悬空，已自动停车', true);
   prevCliff=!!d.cliff;
+  // 巡线自己结束（丢线/被避障或手动指令打断）
+  if(lineBusy && !d.line){ lineBusy=false; toast('巡线结束：丢线或被接管', true); }
+  if(d.line) lineBusy=true;
 
   // 抬头显示补充
   $('hudgear').textContent = d.gear||'P';

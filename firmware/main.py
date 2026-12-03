@@ -24,6 +24,8 @@ from machine import Pin, PWM, SoftI2C
 from ssd1306 import SSD1306_I2C
 from car import CAR
 import car as car_mod      # 为了直接读码盘原始计数 count1
+import extra               # 桌边保护 / 红外急停 / 巡线（单独文件省编译内存）
+
 
 # ===== 网络配置 =====
 # 真实凭据放在 secrets.py（不进版本库，见 secrets.example.py）。
@@ -182,28 +184,6 @@ uturn_t = 0
 sentry_hits = 0
 sentry_cooldown = 0
 
-# ===== 安全/自主：桌边保护、红外急停、巡线 =====
-CLIFF_MS = 1500          # 「刚见过浅色地面」的有效期，防深色地面误判
-LINE_DUTY = 520          # 巡线基础占空比（>500 才走堵转保护）
-LINE_SIGN = 1            # 纠偏方向反了就改 -1
-cliff_on = cliff_lock = line_on = ir_on = False
-line_err = -9            # 巡线偏差 -2(左)..2(右)，-9 = 没在巡线
-ir_n = 0                 # 红外下降沿计数（中断里只加）
-ir_hit_ms = last_light_ms = last_cliff_ms = last_line = last_ir = 0
-cliff_cnt = line_lost = 0
-
-
-def ir_edge(p):
-    global ir_n
-    ir_n += 1
-
-
-try:
-    car.IR.irq(ir_edge, Pin.IRQ_FALLING)
-except Exception:
-    pass
-
-
 def apply_lr(dl, dr):
     # 电机 1/4 在右、2/3 在左（由 l/r/fl/fr 的引脚组合反推）；逻辑前进 = 物理倒
     pins = (car.M1_P, car.M1_N, car.M2_P, car.M2_N,
@@ -278,7 +258,7 @@ def release():
 def ramp_tick():
     """每 20ms 调一次：占空比按斜坡逼近目标值，速度才有推背感而不是开关感"""
     global cur_duty, moving, coasting, cur_dir
-    if line_on or not moving or cur_dir is None:
+    if extra.line_on or not moving or cur_dir is None:
         return
     up = SPEED_MODES[speed_mode][1]
     down = SPEED_MODES[speed_mode][2]
@@ -470,7 +450,7 @@ def sentry_check():
 
 def hold(name):
     """持续运动指令：按键按下时调用，立刻返回，电机保持转动"""
-    global ncmd, blocked, auto_wait_dir, sentry, uturn_from, line_on
+    global ncmd, blocked, auto_wait_dir, sentry, uturn_from
     ncmd += 1
     uturn_from = None
     if name in ('on', 'off'):
@@ -497,12 +477,12 @@ def hold(name):
         # 紧急制动：单踏板模式下也是硬停
         blocked = False
         auto_wait_dir = None
-        line_on = False
+        extra.line_on = False
         stop_moving()
         return '紧急制动'
     if name in DIRS:
         name = gear_dir(name)
-        line_on = False          # 手动开车 = 接管巡线
+        extra.line_on = False          # 手动开车 = 接管巡线
         if gear in ('P', 'N'):
             # 和真车一样：没挂行驶档不走，但自动帮你挂上（避免按了没反应）
             globals()['gear'] = 'D'   # P/N 时只自动挂 D：以前按一次后退就锁在 R，前进键也跟着倒车
@@ -518,17 +498,17 @@ def hold(name):
     # 停止 / 松手
     blocked = False
     auto_wait_dir = None
-    line_on = False
+    extra.line_on = False
     return release()
 
 
 def cmd(name):
     """一次性脉冲指令（点按 / 网页上的链接用）"""
-    global ncmd, motor_ms, line_on
+    global ncmd, motor_ms
     ncmd += 1
     if name in DIRS:
         name = gear_dir(name)
-        line_on = False
+        extra.line_on = False
         start_dir(name)
         motor_ms += MOVE_MS
         return NAMES[name]
@@ -548,17 +528,17 @@ def cmd(name):
         car.light_off()
         globals()['light_on'] = False
         return '远光关'
-    line_on = False
+    extra.line_on = False
     stop_moving()
     return '停止'
 
 
 def set_gear(g):
-    global gear, blocked, auto_wait_dir, uturn_from, line_on
+    global gear, blocked, auto_wait_dir, uturn_from
     if g not in ('P', 'R', 'N', 'D'):
         return '档位无效'
     uturn_from = None
-    line_on = False
+    extra.line_on = False
     gear = g
     if g in ('P', 'N'):
         stop_moving()
@@ -569,32 +549,23 @@ def set_gear(g):
 
 
 def set_toggle(name, val):
-    global onepedal, autopilot, sentry, blocked, auto_wait_dir
-    global cliff_on, cliff_lock, ir_on, ir_n, line_on, line_err, last_light_ms, moving, cur_dir
-    if name == 'cliff':
-        cliff_on = bool(val)
-        cliff_lock = False
-        last_light_ms = time.ticks_ms()
-        if not cliff_on:
+    global onepedal, autopilot, sentry, blocked, auto_wait_dir, moving, cur_dir, last_keepalive
+    if name in ('cliff', 'ir', 'line'):
+        msg = extra.toggle(name, val)
+        if name == 'cliff' and not val:
             blocked = False
-        return '桌边保护 ' + ('开' if cliff_on else '关')
-    if name == 'ir':
-        ir_on = bool(val)
-        ir_n = 0
-        return '红外急停 ' + ('开' if ir_on else '关')
-    if name == 'line':
-        line_on = bool(val)
-        line_err = -9
-        if line_on:
-            globals()['gear'] = 'D'
-            blocked = False
-            auto_wait_dir = None
-            moving = True
-            cur_dir = 'f'
-            last_light_ms = time.ticks_ms()
-        else:
-            stop_moving()
-        return '巡线 ' + ('开' if line_on else '关')
+        elif name == 'line':
+            if extra.line_on:
+                globals()['gear'] = 'D'
+                blocked = False
+                auto_wait_dir = None
+                moving = True
+                cur_dir = 'f'
+                # 立刻续心跳，否则下面那圈「1.2s 没心跳」会把它当成掉线马上停掉
+                last_keepalive = time.ticks_ms()
+            else:
+                stop_moving()
+        return msg
     if name == 'onepedal':
         onepedal = bool(val)
         return '单踏板 ' + ('开' if onepedal else '关')
@@ -669,11 +640,11 @@ def board_status():
         'wait': 1 if auto_wait_dir is not None else 0,
         'uturn': 1 if uturn_from is not None else 0,
         'sentry': 1 if sentry else 0,
-        'cliff': 1 if cliff_lock else 0,
-        'cliffon': 1 if cliff_on else 0,
-        'ir': 1 if ir_on else 0,
-        'line': 1 if line_on else 0,
-        'lv': line_err,
+        'cliff': 1 if extra.cliff_lock else 0,
+        'cliffon': 1 if extra.cliff_on else 0,
+        'ir': 1 if extra.ir_on else 0,
+        'line': 1 if extra.line_on else 0,
+        'lv': extra.line_err,
         'loops': loop_n,
         'oled_ms': _oled_ms,
         'meas_ms': meas_ms,
@@ -809,6 +780,9 @@ last_loop = 0
 # 停在最后一档占空比上继续跑 —— 这是最危险的一种失败。
 wdt = machine.WDT(timeout=4000)
 
+EM = {'cliff': '桌边悬空，已停车', 'ir': '红外急停', 'line': '巡线丢失，已停车'}
+extra.init(car, stop_moving, alarm, apply_lr)
+
 while True:
     wdt.feed()
     loop_n += 1
@@ -826,65 +800,17 @@ while True:
             uturn_from = None
             stop_moving()
 
-    # 桌边保护：五路同时失去反射（1.5s 内还见过浅色地面）→ 悬空，硬停并锁住
-    if cliff_on and not cliff_lock and moving and time.ticks_diff(now, last_cliff_ms) >= 25:
-        last_cliff_ms = now
-        if 1 in (car.T1(), car.T2(), car.T3(), car.T4(), car.T5()):
-            last_light_ms = now
-            cliff_cnt = 0
-        elif time.ticks_diff(now, last_light_ms) < CLIFF_MS:
-            cliff_cnt += 1
-            if cliff_cnt > 1:
-                cliff_lock = True
-                stop_moving()
-                alarm(2)
-                last = '桌边悬空，已停车'
-                show_line(last, 32)
-                print('cliff -> stop')
-
-    # 巡线：30ms 一片，按五路加权偏差做左右差速；丢线 600ms 就停
-    if line_on:
-        if not moving or gear in ('P', 'N'):
-            line_on = False
-        else:
-            last_keepalive = now
-            if auto_wait_dir is None and time.ticks_diff(now, last_line) >= 30:
-                last_line = now
-                s = (car.T1(), car.T2(), car.T3(), car.T4(), car.T5())
-                sm = c = 0
-                for i in range(5):
-                    if not s[i]:
-                        sm += i - 2
-                        c += 1
-                if c:
-                    line_err = sm / c
-                    line_lost = 0
-                    cur_duty = LINE_DUTY
-                    d = int(line_err * 130) * LINE_SIGN
-                    apply_lr(max(0, min(1023, LINE_DUTY + d)),
-                             max(0, min(1023, LINE_DUTY - d)))
-                else:
-                    line_lost += 1
-                    if line_lost > 20:
-                        line_on = False
-                        stop_moving()
-                        last = '巡线丢失，已停车'
-                        show_line(last, 32)
-
-    # 红外急停：NEC 一帧 30+ 个下降沿，100ms 里数到 8 个就算按下了遥控器
-    if ir_on and time.ticks_diff(now, last_ir) >= 100:
-        last_ir = now
-        n = ir_n
-        ir_n = 0
-        if n >= 8 and time.ticks_diff(now, ir_hit_ms) > 700:
-            ir_hit_ms = now
-            auto_wait_dir = None
-            stop_moving()
+    # 安全/自主：桌边保护、红外急停、巡线（逻辑在 extra.py）
+    _ev = extra.tick(now, moving, gear, auto_wait_dir)
+    if _ev:
+        if _ev != 'line':
             blocked = True
-            alarm(2)
-            last = '红外急停'
-            show_line(last, 32)
-            print('ir -> stop')
+        last = EM[_ev]
+        show_line(last, 32)
+        print(_ev)
+    if extra.line_on:
+        last_keepalive = now
+        cur_duty = extra.LINE_DUTY
 
     # 油门斜坡（20ms 一档）
     if time.ticks_diff(now, last_ramp) >= 20:
@@ -972,7 +898,7 @@ while True:
         print('hold', name, '->', last)
         reply(conn, '200 OK', 'text/plain; charset=utf-8', last)
     elif path.startswith('/u'):
-        line_on = False
+        extra.line_on = False
         if gear in ('P', 'N'):
             globals()['gear'] = 'D'
         uturn_from = car_mod.count1
@@ -996,13 +922,6 @@ while True:
             last = '参数错误'
         reply(conn, '200 OK', 'text/plain; charset=utf-8', last)
     elif path == '/':
-        # 页面放在闪存里的 page.html，不常驻内存（ESP32 的堆很紧）
-        try:
-            f = open('page.html')
-            page = f.read()
-            f.close()
-        except Exception:
-            page = '<h1>pyCar</h1><p>缺少 page.html</p>'
-        reply(conn, '200 OK', 'text/html; charset=utf-8', page.replace('__LAST__', last))
+        extra.page(conn)
     else:
         reply(conn, '404 Not Found', 'text/plain', 'not found')
