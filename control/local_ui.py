@@ -350,6 +350,7 @@ body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
       <button class="act" id="btnhorn">鸣笛<small>J</small></button>
       <button class="act" id="btnlight">车灯<small>L</small></button>
       <button class="act" id="btnhud">抬头显示<small>H</small></button>
+      <button class="act" id="btnuturn">掉头<small>U</small></button>
       <button class="act mic" id="btnvoice">语音<small>麦克风</small></button>
     </div>
     <div class="keys">
@@ -430,6 +431,7 @@ var held=null, keepTimer=null, beamHeld=false;
 
 function press(c,fromVoice){
   if(!c) return;
+  if(uturnBusy){ uturnBusy=false; $('btnuturn').classList.remove('hot'); }   /* 按别的键 = 接管掉头 */
   audioInit();
   if(!fromVoice) voiceDrive=false;   // 键盘接管语音油门
   if(held===c) return;
@@ -444,6 +446,22 @@ function release(){
   if(!held) return;
   held=null; clearInterval(keepTimer);
   command('none');
+}
+
+/* ===== 掉头：原地转 180° =====
+   在板子上做（/u）：坦克转向，两侧反向转，各自轮子走过的弧长 = π·(轮距/2)。
+   没有陀螺仪，就靠码盘里程闭环 —— 板子 20ms 一圈，不受网络延迟影响；
+   走够里程或超时自己停，页面关掉也不会一直转。按别的键（发 /m/…）立刻接管。 */
+var uturnBusy=false;
+function uturn(){
+  if(uturnBusy){ uturnBusy=false; command('stop'); $('btnuturn').classList.remove('hot'); toast('掉头已取消'); return; }
+  audioInit();
+  fetch('/u',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){ toast(d.msg||'连不上小车',true); return; }
+    uturnBusy=true;
+    $('btnuturn').classList.add('hot');
+    toast('掉头中…再点一次可取消');
+  }).catch(function(){ toast('连不上小车',true); });
 }
 
 function setBeam(on){
@@ -464,6 +482,7 @@ document.addEventListener('keydown',function(e){
   if(k==='k'){ e.preventDefault(); command('off'); return; }
   if(k==='h'){ e.preventDefault(); toggleHud(); return; }
   if(k==='v'){ e.preventDefault(); voiceToggle(); return; }
+  if(k==='u'){ e.preventDefault(); uturn(); return; }
   if(k==='p'){ e.preventDefault(); toggle('autopilot'); return; }
   if(k==='o'){ e.preventDefault(); toggle('onepedal'); return; }
   if(k==='g'){ e.preventDefault(); toggle('sentry'); return; }
@@ -512,6 +531,7 @@ function parseVoice(text){
   if(has('关闭语音','关闭麦克风','关掉语音')) return {a:'voicoff'};
   if(has('停','刹车','制动','急停','stop','别动')) return {a:'stop'};
   if(has('松手','松开','滑行')) return {a:'coast'};
+  if(has('掉头','调头','转身')) return {a:'uturn'};
   if(has('关远光','远光关','关闭远光','关掉远光')) return {a:'beam',on:false};
   if(has('远光','远光灯')) return {a:'beam',on:true};
   if(has('鸣笛','喇叭')) return {a:'horn'};
@@ -564,6 +584,7 @@ function handleVoice(text){
   if(cmd.a==='voicoff'){ voiceStop('语音已关闭'); }
   else if(cmd.a==='stop'){ voiceDrive=false; release(); command('stop'); toast('语音：制动'); }
   else if(cmd.a==='coast'){ voiceDrive=false; release(); toast('语音：滑行'); }
+  else if(cmd.a==='uturn'){ uturn(); toast('语音：掉头'); }
   else if(cmd.a==='drive'){ voiceDriveTo(cmd.c); toast('语音：'+NAME[cmd.c]); }
   else if(cmd.a==='beam'){
     if(cmd.on){
@@ -709,6 +730,7 @@ $('btnlight').addEventListener('click',function(){
   toast(on?'车灯开':'车灯关');
 });
 $('btnhud').addEventListener('click',toggleHud);
+$('btnuturn').addEventListener('click',uturn);
 $('btnbeam').addEventListener('mousedown',function(){ setBeam(true); });
 $('btnbeam').addEventListener('mouseup',function(){ setBeam(false); });
 $('btnbeam').addEventListener('mouseleave',function(){ setBeam(false); });
@@ -726,6 +748,9 @@ function setOnline(ok){
 
 function render(d){
   S=d;
+  if(uturnBusy && !d.uturn){
+    uturnBusy=false; $('btnuturn').classList.remove('hot'); toast('掉头完成');
+  }
   // 车速
   var v=d.speed||0;
   spdEl.textContent=v;
@@ -1130,8 +1155,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 data['hint'] = '麦克风权限弹窗在等你：允许后就能说话（系统设置 → 隐私与安全性 → 麦克风）'
             self._send(200, json.dumps(data), 'application/json; charset=utf-8')
             return
-        # /m/ 持续运动  /c/ 定长脉冲  /g/ 档位  /t/ 开关  /v/ 车速档
-        prefixes = ('/c/', '/m/', '/g/', '/t/', '/v/')
+        # /m/ 持续运动  /c/ 定长脉冲  /g/ 档位  /t/ 开关  /v/ 车速档  /u 掉头
+        prefixes = ('/c/', '/m/', '/g/', '/t/', '/v/', '/u')
         if any(path.startswith(p) for p in prefixes):
             try:
                 body, ms = fetch_board(path)

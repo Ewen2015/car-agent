@@ -173,6 +173,11 @@ FWD = ('f', 'fl', 'fr')
 
 auto_wait_dir = None    # 自动辅助驾驶：被障碍拦下时记住想走的方向
 last_alert_dir = None
+
+# 掉头：原地转向，靠码盘里程闭环（轮子走过 π·轮距/2 就是 180°）
+UTURN_M = 0.20
+uturn_from = None
+uturn_t = 0
 sentry_hits = 0
 sentry_cooldown = 0
 
@@ -434,8 +439,9 @@ def sentry_check():
 
 def hold(name):
     """持续运动指令：按键按下时调用，立刻返回，电机保持转动"""
-    global ncmd, blocked, auto_wait_dir, sentry
+    global ncmd, blocked, auto_wait_dir, sentry, uturn_from
     ncmd += 1
+    uturn_from = None
     if name in ('on', 'off'):
         if name == 'on':
             car.light_on()
@@ -512,9 +518,10 @@ def cmd(name):
 
 
 def set_gear(g):
-    global gear, blocked, auto_wait_dir
+    global gear, blocked, auto_wait_dir, uturn_from
     if g not in ('P', 'R', 'N', 'D'):
         return '档位无效'
+    uturn_from = None
     gear = g
     if g in ('P', 'N'):
         stop_moving()
@@ -598,6 +605,7 @@ def board_status():
         'onepedal': 1 if onepedal else 0,
         'au': 1 if autopilot else 0,
         'wait': 1 if auto_wait_dir is not None else 0,
+        'uturn': 1 if uturn_from is not None else 0,
         'sentry': 1 if sentry else 0,
         'loops': loop_n,
         'oled_ms': _oled_ms,
@@ -782,6 +790,12 @@ while True:
             max_gap = _g
     last_loop = now
     update_speed()
+    if uturn_from is not None:
+        last_keepalive = now
+        if (abs(car_mod.count1 - uturn_from) * COUNT_M >= UTURN_M
+                or time.ticks_diff(now, uturn_t) > 3000):
+            uturn_from = None
+            stop_moving()
 
     # 油门斜坡（20ms 一档）
     if time.ticks_diff(now, last_ramp) >= 20:
@@ -868,6 +882,13 @@ while True:
         show_line(last, 32)
         print('hold', name, '->', last)
         reply(conn, '200 OK', 'text/plain; charset=utf-8', last)
+    elif path.startswith('/u'):
+        if gear in ('P', 'N'):
+            globals()['gear'] = 'D'
+        uturn_from = car_mod.count1
+        uturn_t = now
+        start_dir('r' if path[2:3] == 'r' else 'l')
+        reply(conn, '200 OK', 'text/plain; charset=utf-8', '掉头中')
     elif path.startswith('/g/'):
         last = set_gear(path[3:4].upper())
         reply(conn, '200 OK', 'text/plain; charset=utf-8', last)
