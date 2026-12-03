@@ -130,6 +130,8 @@ CAR_URL=http://<板子 IP> python3 control/local_ui.py
 
 语音运行在独立的本地进程里（`control/voice_daemon.py`），页面通过 `/voice/*` 接口开关它并取回识别结果。第一次用要先执行 `./tools/setup_voice.sh` 装依赖、下模型。
 
+> **为什么点语音会弹一个终端窗口**：macOS 只把麦克风权限给真正的 App，而面板所在的预览服务是个平台二进制，系统连权限框都不弹，只悄悄喂全 0 音频（看上去 READY，其实永远听不到）。所以「语音」开关改用 Terminal 拉起守护进程 —— 终端能正常弹权限框，允许一次以后就一直可用。也可以自己在终端里跑 `./tools/voice.sh`，效果一样。
+
 ## HTTP 接口
 
 板子端是一个极小的 REST 风格接口，所有指令都是 `GET`，返回一行文本。完整定义见 [docs/protocol.md](docs/protocol.md)。

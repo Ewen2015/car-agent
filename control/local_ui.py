@@ -481,7 +481,7 @@ window.addEventListener('blur',function(){ release(); setBeam(false); });
    识别出的句子通过主循环轮询 /voice/events 取回来，再交给 parseVoice()。
    不依赖浏览器的 Web Speech：内嵌浏览器拿不到麦克风，而且它要靠 Google 的识别服务。
    安全：语音油门有一条 10 秒租约，10 秒内没有新的行驶指令就自动松油门。 */
-var voiceWanted=false, voiceErr=false, voicePollTimer=null, voiceReadyShown=false;
+var voiceWanted=false, voiceErr=false, voicePollTimer=null, voiceReadyShown=false, voiceGraceUntil=0;
 var voiceDrive=false, voiceLeaseUntil=0, voiceLeaseTimer=null, beamPulseTimer=null;
 var VOICE_LEASE_MS=10000;
 
@@ -590,13 +590,14 @@ function voiceStart(){
   fetch('/voice/start',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
     if(!d.ok){ toast(d.msg||'语音启动失败',true); return; }
     voiceWanted=true;
+    voiceGraceUntil=Date.now()+15000;   /* 终端里起守护进程要几秒，这段时间别报"已停止" */
     voiceUI(true);
     voiceSay('正在启动麦克风…');
     voicePoll();
   }).catch(function(){ toast('连不上本地控制服务',true); });
 }
 function voiceStop(msg){
-  voiceWanted=false;
+  voiceWanted=false; voiceGraceUntil=0;
   clearTimeout(voicePollTimer); voicePollTimer=null;
   if(voiceDrive){ voiceDrive=false; release(); }
   voiceUI(false);
@@ -611,10 +612,15 @@ function voicePoll(){
   if(!voiceWanted) return;
   fetch('/voice/events',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
     if(!d.alive){
+      if(Date.now()<voiceGraceUntil){ voicePollTimer=setTimeout(voicePoll,400); return; }
       voiceStop('语音识别已停止：'+(d.err||'麦克风不可用'));
       return;
     }
-    if(!voiceReadyShown){ voiceReadyShown=true; voiceSay('正在听… 说「前进」「停」'); }
+    voiceGraceUntil=0;
+    if(!voiceReadyShown){
+      if(d.hint){ voiceSay(d.hint); voicePollTimer=setTimeout(voicePoll,600); return; }
+      voiceReadyShown=true; voiceSay('正在听… 说「前进」「停」');
+    }
     (d.texts||[]).forEach(function(t){ voiceSay('🎤 '+t); handleVoice(t); });
     if(voiceWanted) voicePollTimer=setTimeout(voicePoll,280);
   }).catch(function(){ if(voiceWanted) voicePollTimer=setTimeout(voicePoll,700); });
@@ -890,9 +896,30 @@ def project_root():
     return os.path.dirname(here)
 
 
+def voice_pid():
+    """按 pidfile 找一个还活着的守护进程（可能是用户在终端里起的，不在 VOICE 里）。
+    先用 ps 确认命令行，避免 PID 复用认错进程。"""
+    try:
+        with open(VOICE_PIDFILE) as f:
+            pid = int(f.read().strip())
+    except Exception:
+        return 0
+    if pid <= 0:
+        return 0
+    try:
+        out = subprocess.run(['ps', '-p', str(pid), '-o', 'command='],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=2).stdout.decode('utf-8', 'replace')
+    except Exception:
+        return 0
+    return pid if 'voice_daemon.py' in out else 0
+
+
 def voice_alive():
     p = VOICE.get('proc')
-    return bool(p and p.poll() is None)
+    if p and p.poll() is None:
+        return True
+    return bool(voice_pid())
 
 
 def voice_log_tail(n=800):
@@ -920,25 +947,12 @@ VOICE_PIDFILE = '/tmp/pycar_voice.pid'
 
 
 def kill_stale_voice():
-    """代理重启后，上一轮拉起的守护进程还活着并占着麦克风。
-    它不在 VOICE['proc'] 里，直接再起一个会抢不到麦克风，所以先按 pidfile 清理。
-    先确认命令行里确实是 voice_daemon.py，避免 PID 复用误杀别的进程。"""
-    try:
-        with open(VOICE_PIDFILE) as f:
-            pid = int(f.read().strip())
-    except Exception:
-        return
-    if pid <= 0:
+    """代理重启或手动重启时，上一轮的守护进程可能还活着并占着麦克风。
+    它不在 VOICE['proc'] 里，直接再起一个会抢不到麦克风，所以先按 pidfile 清理。"""
+    pid = voice_pid()
+    if not pid:
         return
     if VOICE.get('proc') and VOICE['proc'].pid == pid:
-        return
-    try:
-        out = subprocess.run(['ps', '-p', str(pid), '-o', 'command='],
-                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=2).stdout.decode('utf-8', 'replace')
-    except Exception:
-        return
-    if 'voice_daemon.py' not in out:
         return
     try:
         os.kill(pid, 15)
@@ -951,6 +965,19 @@ def voice_start():
     if voice_alive():
         return {'ok': True, 'msg': '已在倾听'}
     kill_stale_voice()
+
+    # 预览服务器所在的进程拿不到麦克风：macOS 只认「真正的 App」（它是个平台
+    # 二进制），不会给它弹权限框，只默默喂全 0。终端是正经 App，能弹框授权，
+    # 所以让 Terminal 去起守护进程；两边靠 /tmp/pycar_voice.pid 认亲。
+    cmd = os.path.join(project_root(), 'tools', 'voice.command')
+    if os.path.exists(cmd):
+        try:
+            subprocess.Popen(['open', '-a', 'Terminal', cmd],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {'ok': True, 'msg': '正在终端里启动麦克风（首次请允许麦克风）'}
+        except Exception:
+            pass
+
     # 预览进程受 macOS 沙盒限制读不了 Documents，运行时副本统一放在 /tmp/pycar_ui
     script = os.path.join(VOICE_RUNTIME, 'voice_daemon.py')
     if not os.path.exists(script):
@@ -990,6 +1017,14 @@ def voice_stop():
             except Exception:
                 pass
     VOICE['proc'] = None
+    # 用户在终端里起的守护进程不在 VOICE 里，也要能从这个开关关掉
+    pid = voice_pid()
+    if pid:
+        try:
+            os.kill(pid, 15)
+            time.sleep(0.3)
+        except Exception:
+            pass
     if VOICE.get('logfh'):
         try:
             VOICE['logfh'].close()
@@ -1065,6 +1100,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 err = voice_error()
                 if err:
                     data['err'] = err
+            elif 'READY' not in voice_log_tail(4000):
+                # 进程活着但还没打开麦克风：多半是系统权限弹窗在等用户点允许
+                data['hint'] = '麦克风权限弹窗在等你：允许后就能说话（系统设置 → 隐私与安全性 → 麦克风）'
             self._send(200, json.dumps(data), 'application/json; charset=utf-8')
             return
         # /m/ 持续运动  /c/ 定长脉冲  /g/ 档位  /t/ 开关  /v/ 车速档

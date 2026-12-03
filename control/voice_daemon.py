@@ -89,9 +89,29 @@ def run_mic(url, model, grammar, device):
                            dtype='int16', channels=1) as stream:
         print('READY', flush=True)
         last_ping = time.time()
+        last_level = time.time()
+        peak = 0
+        silent = 0
         while True:
             data, overflowed = stream.read(4000)
-            if rec.AcceptWaveform(bytes(data)):
+            raw = bytes(data)
+            # 电平巡检：麦克风没权限时 macOS 不报错，只喂全 0，stream 看上去一切正常
+            if raw:
+                peak = max(peak, max(abs(v) for v in memoryview(raw).cast('h')[::37]))
+            if time.time() - last_level > 2:
+                quiet = (peak == 0)
+                print('LEVEL', peak, flush=True)
+                peak = 0
+                last_level = time.time()
+                # 真麦克风在安静房间也有底噪；连续 6 秒全 0 只可能是系统没给音频
+                # （预览服务器被沙盒拦住时就是这样，不报错，只喂 0）
+                silent = silent + 1 if quiet else 0
+                if silent >= 3:
+                    print('ERROR MicSilent 麦克风收到的是全 0：系统没给这个进程麦克风权限。'
+                          '到 系统设置 → 隐私与安全性 → 麦克风 里勾选 Python，'
+                          '或改用终端运行 ./tools/voice.sh', flush=True)
+                    return
+            if rec.AcceptWaveform(raw):
                 res = json.loads(rec.Result())
                 text = (res.get('text') or '').strip()
                 if text:
