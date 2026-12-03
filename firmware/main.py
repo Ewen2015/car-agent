@@ -175,7 +175,7 @@ auto_wait_dir = None    # 自动辅助驾驶：被障碍拦下时记住想走的
 last_alert_dir = None
 
 # 掉头：原地转向，靠码盘里程闭环（轮子走过 π·轮距/2 就是 180°）
-UTURN_M = 0.42
+UTURN_M = 0.37
 uturn_from = None
 uturn_t = 0
 sentry_hits = 0
