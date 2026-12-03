@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import socketserver
+import subprocess
 import sys
 import time
 import urllib.request
@@ -138,6 +139,29 @@ footer{flex:0 0 auto;display:flex;align-items:center;justify-content:space-betwe
 .act.beam.hot{background:radial-gradient(circle at 50% 0%,#2c4a66,#0d1b27);border-color:#bfe4ff;
   box-shadow:0 0 26px rgba(191,228,255,.35)}
 .act.beam.hot small{color:#9dc9e6}
+/* 语音：开关 + 实时听写 */
+.act.mic.listening{background:linear-gradient(180deg,#10332a,#0a1e18);border-color:#2fe08a;
+  color:#dcffee;box-shadow:0 0 0 1px rgba(47,224,138,.2),0 0 22px rgba(47,224,138,.22)}
+.act.mic.listening small{color:#78e0ae}
+#voicebar{position:fixed;left:50%;top:60px;transform:translateX(-50%) translateY(-8px);
+  display:flex;align-items:flex-start;gap:9px;max-width:min(600px,90vw);
+  padding:9px 16px 9px 13px;border-radius:14px;background:rgba(8,15,21,.96);
+  border:1px solid #1d3442;color:#b6d2e4;font-size:12.5px;letter-spacing:.4px;
+  line-height:1.5;text-align:left;opacity:0;pointer-events:none;
+  transition:opacity .2s,transform .2s;z-index:40;
+  box-shadow:0 10px 30px rgba(0,0,0,.45)}
+#voicebar.on{opacity:1;transform:translateX(-50%) translateY(0)}
+#voicebar i{width:8px;height:8px;margin-top:5px;border-radius:50%;background:#2fe08a;flex:0 0 auto;
+  animation:vpulse 1.1s ease-in-out infinite}
+#voicebar.err{background:rgba(38,12,17,.97);border-color:#7a2b38;color:#ffd2d8}
+#voicebar.err i{background:#ff4a5c;animation:none}
+#voicebar button{margin-left:10px;flex:0 0 auto;font:inherit;font-size:11px;letter-spacing:.4px;
+  padding:4px 11px;border-radius:999px;border:1px solid #3a6076;background:#10222e;
+  color:#9fd4f0;cursor:pointer;white-space:nowrap}
+#voicebar button:hover{border-color:#4d8db0;color:#eaf7ff}
+#voicebar button[hidden]{display:none}
+@keyframes vpulse{0%,100%{opacity:.25;transform:scale(.82)}50%{opacity:1;transform:scale(1.12)}}
+body.hudon #voicebar{display:none}
 .keys{font-size:10px;color:#42525f;letter-spacing:1px;text-align:right;line-height:1.9}
 .keys b{color:#7e93a5;font-weight:600}
 body.alert{animation:alarm .42s ease-in-out 3}
@@ -218,6 +242,9 @@ body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
   .actions{justify-content:center}
   .keys{display:none}
   .toast{bottom:74px}
+  #voicebar{top:52px;max-width:94vw;font-size:11.5px}
+  .actions{flex-wrap:wrap;gap:6px}
+  .act{min-width:0;flex:1 1 0;padding:8px 4px}
 }
 </style></head><body>
 <div class="stage">
@@ -327,14 +354,17 @@ body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
       <button class="act" id="btnhorn">鸣笛<small>J</small></button>
       <button class="act" id="btnlight">车灯<small>L</small></button>
       <button class="act" id="btnhud">抬头显示<small>H</small></button>
+      <button class="act mic" id="btnvoice">语音<small>麦克风</small></button>
     </div>
     <div class="keys">
       <b>W/S</b> 前进后退　<b>A/D</b> 转向　<b>Q/E</b> 斜向　<b>空格</b> 制动　<b>F</b> 远光<br>
-      <b>P</b> 辅助驾驶　<b>O</b> 单踏板　<b>G</b> 哨兵　<b>1/2/3</b> 车速　<b>H</b> 抬头显示
+      <b>P</b> 辅助驾驶　<b>O</b> 单踏板　<b>G</b> 哨兵　<b>1/2/3</b> 车速　<b>H</b> 抬头<br>
+      <b>V</b> 语音开关　语音指令：前进 / 停 / 左转 / 开灯 / 远光 / 鸣笛 / 辅助驾驶
     </div>
   </footer>
 </div>
 
+<div id="voicebar"><i></i><span id="voicebarText">正在听…</span><button id="voiceopen" hidden>在 Chrome 打开</button></div>
 <div class="toast" id="toast"></div>
 
 <div id="hud">
@@ -402,9 +432,10 @@ var KEYMAP={w:'f',arrowup:'f',s:'b',arrowdown:'b',a:'l',arrowleft:'l',d:'r',arro
             q:'fl',e:'fr',' ':'stop',x:'stop'};
 var held=null, keepTimer=null, beamHeld=false;
 
-function press(c){
+function press(c,fromVoice){
   if(!c) return;
   audioInit();
+  if(!fromVoice) voiceDrive=false;   // 键盘接管语音油门
   if(held===c) return;
   held=c;
   command(c);
@@ -413,6 +444,7 @@ function press(c){
   keepTimer=setInterval(function(){ if(held) command(held); },500);
 }
 function release(){
+  voiceDrive=false;
   if(!held) return;
   held=null; clearInterval(keepTimer);
   command('none');
@@ -435,6 +467,7 @@ document.addEventListener('keydown',function(e){
   if(k==='l'){ e.preventDefault(); command('on'); return; }
   if(k==='k'){ e.preventDefault(); command('off'); return; }
   if(k==='h'){ e.preventDefault(); toggleHud(); return; }
+  if(k==='v'){ e.preventDefault(); voiceToggle(); return; }
   if(k==='p'){ e.preventDefault(); toggle('autopilot'); return; }
   if(k==='o'){ e.preventDefault(); toggle('onepedal'); return; }
   if(k==='g'){ e.preventDefault(); toggle('sentry'); return; }
@@ -446,6 +479,186 @@ document.addEventListener('keyup',function(e){
   else if(k==='f'){ e.preventDefault(); setBeam(false); }
 });
 window.addEventListener('blur',function(){ release(); setBeam(false); });
+
+/* ===== 语音控制 =====
+   用浏览器内置的语音识别（macOS 自带麦克风），连续听中文，边说边转写。
+   需要麦克风权限；如果当前环境没有识别服务（Electron 内置浏览器常见），
+   用 Safari / Chrome 打开本页即可。
+   安全：语音油门有一条 10 秒租约，10 秒内没有新的行驶指令就自动松油门。 */
+var SRClass = window.SpeechRecognition || window.webkitSpeechRecognition;
+var recog=null, voiceWanted=false, voiceRestartTimer=null, voiceErr=false;
+var voiceDrive=false, voiceLeaseUntil=0, voiceLeaseTimer=null, beamPulseTimer=null;
+var VOICE_LEASE_MS=10000;
+
+function voiceSay(text,err){
+  var bar=$('voicebar');
+  $('voicebarText').textContent=text;
+  bar.classList.toggle('err',!!err);
+}
+function voiceUI(on){
+  $('btnvoice').classList.toggle('listening',on);
+  $('btnvoice').querySelector('small').textContent = on?'倾听中':'麦克风';
+  $('voicebar').classList.toggle('on',on);
+}
+
+function vnorm(t){
+  return (t||'').toLowerCase().replace(/[\s，。、！？,.!?；;：:"'“”‘’…]/g,'');
+}
+
+/* 把一句话解析成动作；单独抽出来，方便不开麦测试 */
+function parseVoice(text){
+  var t=vnorm(text);
+  if(!t) return null;
+  var has=function(){ for(var i=0;i<arguments.length;i++){ if(t.indexOf(arguments[i])>=0) return true; } return false; };
+  var off=function(){ return has('关','关闭','关掉','退出','停止'); };
+
+  if(has('停','刹车','制动','急停','stop','别动')) return {a:'stop'};
+  if(has('松手','松开','滑行')) return {a:'coast'};
+  if(has('关远光','远光关','关闭远光','关掉远光')) return {a:'beam',on:false};
+  if(has('远光','远光灯')) return {a:'beam',on:true};
+  if(has('鸣笛','喇叭')) return {a:'horn'};
+  if(has('车灯','灯光','大灯','灯')){
+    if(has('关','灭')) return {a:'light',on:false};
+    if(has('开','亮')) return {a:'light',on:true};
+  }
+  if(has('辅助驾驶','自动驾驶')) return {a:'toggle',name:'autopilot',on:!off()};
+  if(has('单踏板')) return {a:'toggle',name:'onepedal',on:!off()};
+  if(has('哨兵')) return {a:'toggle',name:'sentry',on:!off()};
+  if(has('抬头','hud')) return {a:'hud',on:!off()};
+  if(has('驻车')) return {a:'gear',g:'P'};
+  if(has('空挡','空档')) return {a:'gear',g:'N'};
+  if(has('倒挡','倒档')) return {a:'gear',g:'R'};
+  if(has('前进挡','前进档')) return {a:'gear',g:'D'};
+  if(has('舒适')) return {a:'mode',m:1};
+  if(has('极速','运动模式')) return {a:'mode',m:3};
+  if(has('标准')) return {a:'mode',m:2};
+  if(has('左前')) return {a:'drive',c:'fl'};
+  if(has('右前')) return {a:'drive',c:'fr'};
+  if(has('后退','倒车','往后','向后','退后')) return {a:'drive',c:'b'};
+  if(has('左转','向左','左拐','左')) return {a:'drive',c:'l'};
+  if(has('右转','向右','右拐','右')) return {a:'drive',c:'r'};
+  if(has('前进','往前','向前','直行','走','forward','go')) return {a:'drive',c:'f'};
+  return null;
+}
+
+function voiceDriveTo(c){
+  voiceDrive=true;
+  voiceLeaseUntil=Date.now()+VOICE_LEASE_MS;
+  if(!voiceLeaseTimer) voiceLeaseTimer=setInterval(function(){
+    if(voiceDrive && Date.now()>voiceLeaseUntil){
+      voiceDrive=false; release(); toast('语音超时，已松油门');
+    }
+  },500);
+  press(c,true);
+}
+
+function setToggleTo(name,on){
+  var el=document.querySelector('.tile[data-t="'+name+'"]');
+  if(!el) return;
+  if(el.classList.contains('on')===on){ toast('语音：已经是'+(on?'开启':'关闭')+'状态'); return; }
+  toggle(name);
+}
+function setHud(on){ if(hudOn!==on) toggleHud(); }
+
+function handleVoice(text){
+  var cmd=parseVoice(text);
+  if(!cmd) return;
+  if(cmd.a==='stop'){ voiceDrive=false; release(); command('stop'); toast('语音：制动'); }
+  else if(cmd.a==='coast'){ voiceDrive=false; release(); toast('语音：滑行'); }
+  else if(cmd.a==='drive'){ voiceDriveTo(cmd.c); toast('语音：'+NAME[cmd.c]); }
+  else if(cmd.a==='beam'){
+    if(cmd.on){
+      setBeam(true);
+      clearTimeout(beamPulseTimer);
+      beamPulseTimer=setTimeout(function(){ setBeam(false); },3000);
+      toast('语音：远光 3 秒');
+    } else { setBeam(false); toast('语音：远光关'); }
+  }
+  else if(cmd.a==='horn'){ audioInit(); command('horn'); toast('语音：鸣笛'); }
+  else if(cmd.a==='light'){
+    command(cmd.on?'on':'off');
+    $('btnlight').classList.toggle('hot',cmd.on);
+    toast(cmd.on?'语音：车灯开':'语音：车灯关');
+  }
+  else if(cmd.a==='toggle'){ setToggleTo(cmd.name,cmd.on); }
+  else if(cmd.a==='gear'){ setGear(cmd.g); toast('语音：'+GEARNAME[cmd.g]+'挡'); }
+  else if(cmd.a==='mode'){ setMode(cmd.m); }
+  else if(cmd.a==='hud'){ setHud(cmd.on); toast('语音：抬头显示'+(cmd.on?'开':'关')); }
+}
+
+function buildRecog(){
+  var r=new SRClass();
+  r.lang='zh-CN'; r.continuous=true; r.interimResults=true; r.maxAlternatives=1;
+  r.onstart=function(){ voiceUI(true); if(!voiceDrive) voiceSay('正在听… 说「前进」「停」'); };
+  r.onresult=function(e){
+    var fin='', interim='';
+    for(var i=e.resultIndex;i<e.results.length;i++){
+      var t=e.results[i][0].transcript;
+      if(e.results[i].isFinal) fin+=t; else interim+=t;
+    }
+    if(interim) voiceSay('🎤 '+interim);
+    if(fin){ voiceSay('🎤 '+fin); handleVoice(fin); }
+  };
+  r.onerror=function(e){
+    var err=e.error;
+    if(err==='not-allowed'||err==='service-not-allowed'){
+      voiceStop('麦克风未授权：系统设置 → 隐私与安全性 → 麦克风，允许 Claude；或用 Safari 打开本页');
+    } else if(err==='network'){
+      voiceStop('语音识别服务不可用（内嵌浏览器常见）：用 Safari 或 Chrome 打开本页');
+    } else if(err==='audio-capture'){
+      voiceStop('找不到麦克风');
+    }
+    /* no-speech / aborted 不报错，交给 onend 自动续听 */
+  };
+  r.onend=function(){
+    if(!voiceWanted){
+      // 出错时的提示条要留着，别被 onend 关掉
+      $('btnvoice').classList.remove('listening');
+      $('btnvoice').querySelector('small').textContent='麦克风';
+      if(!voiceErr) voiceUI(false);
+      return;
+    }
+    clearTimeout(voiceRestartTimer);
+    voiceRestartTimer=setTimeout(function(){
+      if(!voiceWanted) return;
+      try{ r.start(); }catch(e){}
+    },400);
+  };
+  return r;
+}
+
+function voiceStart(){
+  voiceErr=false;
+  $('voiceopen').hidden = true;
+  if(!SRClass){ toast('这个环境不支持语音识别，请用 Safari 或 Chrome 打开本页',true); return; }
+  if(!recog) recog=buildRecog();
+  voiceWanted=true;
+  voiceUI(true);
+  voiceSay('正在听… 说「前进」「停」');
+  try{ recog.start(); }catch(e){}
+}
+function voiceStop(msg){
+  voiceWanted=false;
+  clearTimeout(voiceRestartTimer); voiceRestartTimer=null;
+  try{ if(recog) recog.abort(); }catch(e){}
+  if(voiceDrive){ voiceDrive=false; release(); }
+  voiceUI(false);
+  if(msg){
+    voiceErr=true;
+    voiceSay(msg,true); $('voicebar').classList.add('on'); toast(msg,true);
+    $('voiceopen').hidden = false;
+    setTimeout(function(){ if(!voiceWanted) $('voicebar').classList.remove('on'); },8000);
+  }
+}
+function voiceToggle(){ if(voiceWanted) voiceStop(); else voiceStart(); }
+
+$('btnvoice').addEventListener('click',voiceToggle);
+$('voiceopen').addEventListener('click',function(ev){
+  ev.stopPropagation();
+  fetch('/open-browser',{cache:'no-store'}).then(function(r){return r.text();})
+    .then(function(t){ toast(t); })
+    .catch(function(){ toast('打开浏览器失败',true); });
+});
 
 /* ===== 报警：板子没有蜂鸣器，声音和红闪都由电脑这边发出 ===== */
 var ac=null,lastSiren=0,prevAlert=0;
@@ -726,6 +939,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except Exception as exc:
                 data = {'online': False, 'err': str(exc)}
             self._send(200, json.dumps(data), 'application/json; charset=utf-8')
+            return
+        if path == '/open-browser':
+            # 内嵌浏览器拿不到麦克风时，用系统浏览器打开同一个页面
+            url = 'http://localhost:%d/' % PORT
+            try:
+                subprocess.Popen(['open', '-a', 'Google Chrome', url])
+                msg = '已在 Chrome 打开，允许麦克风后点「语音」'
+            except Exception:
+                subprocess.Popen(['open', url])
+                msg = '已在默认浏览器打开，允许麦克风后点「语音」'
+            self._send(200, msg, 'text/plain; charset=utf-8')
             return
         # /m/ 持续运动  /c/ 定长脉冲  /g/ 档位  /t/ 开关  /v/ 车速档
         prefixes = ('/c/', '/m/', '/g/', '/t/', '/v/')
