@@ -961,6 +961,29 @@ def kill_stale_voice():
         pass
 
 
+def terminal_launcher():
+    """在 /tmp 写一个 .command：Terminal 双击/打开它就跑守护进程。
+    放在 /tmp 是为了避开「终端想访问你的文稿文件夹」那次多余的 TCC 弹框。"""
+    d = VOICE_RUNTIME
+    script = os.path.join(d, 'voice_daemon.py')
+    model = os.path.join(d, 'models', 'vosk-model-small-cn-0.22')
+    if not (os.path.exists(script) and os.path.isdir(model)):
+        return ''
+    path = os.path.join(d, 'voice.command')
+    body = ('#!/bin/bash\n'
+            'export PYTHONPATH=%s/pylibs\n'
+            'cd %s\n'
+            '%s %s --url http://127.0.0.1:%d --model %s 2>&1 | tee -a %s\n'
+            % (d, d, sys.executable, script, PORT, model, VOICE_LOG))
+    try:
+        with open(path, 'w') as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+        return path
+    except Exception:
+        return ''
+
+
 def voice_start():
     if voice_alive():
         return {'ok': True, 'msg': '已在倾听'}
@@ -969,8 +992,10 @@ def voice_start():
     # 预览服务器所在的进程拿不到麦克风：macOS 只认「真正的 App」（它是个平台
     # 二进制），不会给它弹权限框，只默默喂全 0。终端是正经 App，能弹框授权，
     # 所以让 Terminal 去起守护进程；两边靠 /tmp/pycar_voice.pid 认亲。
-    cmd = os.path.join(project_root(), 'tools', 'voice.command')
-    if os.path.exists(cmd):
+    cmd = terminal_launcher()
+    if not cmd:
+        cmd = os.path.join(project_root(), 'tools', 'voice.command')
+    if cmd and os.path.exists(cmd):
         try:
             subprocess.Popen(['open', '-a', 'Terminal', cmd],
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
