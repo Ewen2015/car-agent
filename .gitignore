@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 .venv/
 
+# 语音模型（用 tools/setup_voice.sh 下载）
+models/
+
 # macOS
 .DS_Store
 

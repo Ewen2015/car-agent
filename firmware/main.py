@@ -466,7 +466,7 @@ def hold(name):
         name = gear_dir(name)
         if gear in ('P', 'N'):
             # 和真车一样：没挂行驶档不走，但自动帮你挂上（避免按了没反应）
-            globals()['gear'] = 'R' if name == 'b' else 'D'
+            globals()['gear'] = 'D'   # P/N 时只自动挂 D：以前按一次后退就锁在 R，前进键也跟着倒车
         if blocked and name in FWD:
             return '障碍物，先停'
         if auto_wait_dir is not None:
@@ -687,9 +687,15 @@ def reply(conn, code, ctype, body):
             'Cache-Control: no-store\r\nConnection: close\r\n\r\n' % (code, ctype, len(b)))
     # 头和内容必须一次 write 出去：分两次写会触发 TCP 延迟 ACK，
     # 板子会在第二次 write 上被卡 ~200ms，整个主循环（斜坡、避障）都跟着停摆。
-    conn.write(head.encode() + b)
-    time.sleep_ms(5)
-    conn.close()
+    try:
+        conn.write(head.encode() + b)
+    except Exception:
+        pass        # 浏览器刷新/关标签会中途断开，写失败不能让主循环挂掉
+    try:
+        time.sleep_ms(5)
+        conn.close()
+    except Exception:
+        pass
 
 
 def wifi_connect():
@@ -762,7 +768,12 @@ meas_ms = 0
 max_gap = 0
 last_loop = 0
 
+# 看门狗：主循环一旦异常退出，4 秒后硬件复位。没有它的话循环挂了电机会
+# 停在最后一档占空比上继续跑 —— 这是最危险的一种失败。
+wdt = machine.WDT(timeout=4000)
+
 while True:
+    wdt.feed()
     loop_n += 1
     now = time.ticks_ms()
     if last_loop:

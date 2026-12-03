@@ -18,6 +18,7 @@ import socketserver
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 DEFAULT_BOARD = 'http://192.168.31.243'   # 改成本车的 IP，或用 CAR_URL 环境变量
@@ -155,11 +156,6 @@ footer{flex:0 0 auto;display:flex;align-items:center;justify-content:space-betwe
   animation:vpulse 1.1s ease-in-out infinite}
 #voicebar.err{background:rgba(38,12,17,.97);border-color:#7a2b38;color:#ffd2d8}
 #voicebar.err i{background:#ff4a5c;animation:none}
-#voicebar button{margin-left:10px;flex:0 0 auto;font:inherit;font-size:11px;letter-spacing:.4px;
-  padding:4px 11px;border-radius:999px;border:1px solid #3a6076;background:#10222e;
-  color:#9fd4f0;cursor:pointer;white-space:nowrap}
-#voicebar button:hover{border-color:#4d8db0;color:#eaf7ff}
-#voicebar button[hidden]{display:none}
 @keyframes vpulse{0%,100%{opacity:.25;transform:scale(.82)}50%{opacity:1;transform:scale(1.12)}}
 body.hudon #voicebar{display:none}
 .keys{font-size:10px;color:#42525f;letter-spacing:1px;text-align:right;line-height:1.9}
@@ -364,7 +360,7 @@ body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
   </footer>
 </div>
 
-<div id="voicebar"><i></i><span id="voicebarText">正在听…</span><button id="voiceopen" hidden>在 Chrome 打开</button></div>
+<div id="voicebar"><i></i><span id="voicebarText">正在听…</span></div>
 <div class="toast" id="toast"></div>
 
 <div id="hud">
@@ -481,12 +477,11 @@ document.addEventListener('keyup',function(e){
 window.addEventListener('blur',function(){ release(); setBeam(false); });
 
 /* ===== 语音控制 =====
-   用浏览器内置的语音识别（macOS 自带麦克风），连续听中文，边说边转写。
-   需要麦克风权限；如果当前环境没有识别服务（Electron 内置浏览器常见），
-   用 Safari / Chrome 打开本页即可。
+   麦克风在本地进程里（control/voice_daemon.py + Vosk 离线中文模型），
+   识别出的句子通过主循环轮询 /voice/events 取回来，再交给 parseVoice()。
+   不依赖浏览器的 Web Speech：内嵌浏览器拿不到麦克风，而且它要靠 Google 的识别服务。
    安全：语音油门有一条 10 秒租约，10 秒内没有新的行驶指令就自动松油门。 */
-var SRClass = window.SpeechRecognition || window.webkitSpeechRecognition;
-var recog=null, voiceWanted=false, voiceRestartTimer=null, voiceErr=false;
+var voiceWanted=false, voiceErr=false, voicePollTimer=null, voiceReadyShown=false;
 var voiceDrive=false, voiceLeaseUntil=0, voiceLeaseTimer=null, beamPulseTimer=null;
 var VOICE_LEASE_MS=10000;
 
@@ -502,7 +497,9 @@ function voiceUI(on){
 }
 
 function vnorm(t){
-  return (t||'').toLowerCase().replace(/[\s，。、！？,.!?；;：:"'“”‘’…]/g,'');
+  var s=(t||'').toLowerCase().replace(/[\s，。、！？,.!?；;：:"'“”‘’…]/g,'');
+  // 中文模型常把「关」识别成「关于」（同音词），起头的“关于”当“关闭”处理
+  return s.replace(/^关于/,'关闭');
 }
 
 /* 把一句话解析成动作；单独抽出来，方便不开麦测试 */
@@ -512,6 +509,7 @@ function parseVoice(text){
   var has=function(){ for(var i=0;i<arguments.length;i++){ if(t.indexOf(arguments[i])>=0) return true; } return false; };
   var off=function(){ return has('关','关闭','关掉','退出','停止'); };
 
+  if(has('关闭语音','关闭麦克风','关掉语音')) return {a:'voicoff'};
   if(has('停','刹车','制动','急停','stop','别动')) return {a:'stop'};
   if(has('松手','松开','滑行')) return {a:'coast'};
   if(has('关远光','远光关','关闭远光','关掉远光')) return {a:'beam',on:false};
@@ -563,7 +561,8 @@ function setHud(on){ if(hudOn!==on) toggleHud(); }
 function handleVoice(text){
   var cmd=parseVoice(text);
   if(!cmd) return;
-  if(cmd.a==='stop'){ voiceDrive=false; release(); command('stop'); toast('语音：制动'); }
+  if(cmd.a==='voicoff'){ voiceStop('语音已关闭'); }
+  else if(cmd.a==='stop'){ voiceDrive=false; release(); command('stop'); toast('语音：制动'); }
   else if(cmd.a==='coast'){ voiceDrive=false; release(); toast('语音：滑行'); }
   else if(cmd.a==='drive'){ voiceDriveTo(cmd.c); toast('语音：'+NAME[cmd.c]); }
   else if(cmd.a==='beam'){
@@ -586,79 +585,43 @@ function handleVoice(text){
   else if(cmd.a==='hud'){ setHud(cmd.on); toast('语音：抬头显示'+(cmd.on?'开':'关')); }
 }
 
-function buildRecog(){
-  var r=new SRClass();
-  r.lang='zh-CN'; r.continuous=true; r.interimResults=true; r.maxAlternatives=1;
-  r.onstart=function(){ voiceUI(true); if(!voiceDrive) voiceSay('正在听… 说「前进」「停」'); };
-  r.onresult=function(e){
-    var fin='', interim='';
-    for(var i=e.resultIndex;i<e.results.length;i++){
-      var t=e.results[i][0].transcript;
-      if(e.results[i].isFinal) fin+=t; else interim+=t;
-    }
-    if(interim) voiceSay('🎤 '+interim);
-    if(fin){ voiceSay('🎤 '+fin); handleVoice(fin); }
-  };
-  r.onerror=function(e){
-    var err=e.error;
-    if(err==='not-allowed'||err==='service-not-allowed'){
-      voiceStop('麦克风未授权：系统设置 → 隐私与安全性 → 麦克风，允许 Claude；或用 Safari 打开本页');
-    } else if(err==='network'){
-      voiceStop('语音识别服务不可用（内嵌浏览器常见）：用 Safari 或 Chrome 打开本页');
-    } else if(err==='audio-capture'){
-      voiceStop('找不到麦克风');
-    }
-    /* no-speech / aborted 不报错，交给 onend 自动续听 */
-  };
-  r.onend=function(){
-    if(!voiceWanted){
-      // 出错时的提示条要留着，别被 onend 关掉
-      $('btnvoice').classList.remove('listening');
-      $('btnvoice').querySelector('small').textContent='麦克风';
-      if(!voiceErr) voiceUI(false);
-      return;
-    }
-    clearTimeout(voiceRestartTimer);
-    voiceRestartTimer=setTimeout(function(){
-      if(!voiceWanted) return;
-      try{ r.start(); }catch(e){}
-    },400);
-  };
-  return r;
-}
-
 function voiceStart(){
-  voiceErr=false;
-  $('voiceopen').hidden = true;
-  if(!SRClass){ toast('这个环境不支持语音识别，请用 Safari 或 Chrome 打开本页',true); return; }
-  if(!recog) recog=buildRecog();
-  voiceWanted=true;
-  voiceUI(true);
-  voiceSay('正在听… 说「前进」「停」');
-  try{ recog.start(); }catch(e){}
+  voiceErr=false; voiceReadyShown=false;
+  fetch('/voice/start',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.ok){ toast(d.msg||'语音启动失败',true); return; }
+    voiceWanted=true;
+    voiceUI(true);
+    voiceSay('正在启动麦克风…');
+    voicePoll();
+  }).catch(function(){ toast('连不上本地控制服务',true); });
 }
 function voiceStop(msg){
   voiceWanted=false;
-  clearTimeout(voiceRestartTimer); voiceRestartTimer=null;
-  try{ if(recog) recog.abort(); }catch(e){}
+  clearTimeout(voicePollTimer); voicePollTimer=null;
   if(voiceDrive){ voiceDrive=false; release(); }
   voiceUI(false);
+  fetch('/voice/stop',{cache:'no-store'}).catch(function(){});
   if(msg){
     voiceErr=true;
     voiceSay(msg,true); $('voicebar').classList.add('on'); toast(msg,true);
-    $('voiceopen').hidden = false;
     setTimeout(function(){ if(!voiceWanted) $('voicebar').classList.remove('on'); },8000);
   }
+}
+function voicePoll(){
+  if(!voiceWanted) return;
+  fetch('/voice/events',{cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+    if(!d.alive){
+      voiceStop('语音识别已停止：'+(d.err||'麦克风不可用'));
+      return;
+    }
+    if(!voiceReadyShown){ voiceReadyShown=true; voiceSay('正在听… 说「前进」「停」'); }
+    (d.texts||[]).forEach(function(t){ voiceSay('🎤 '+t); handleVoice(t); });
+    if(voiceWanted) voicePollTimer=setTimeout(voicePoll,280);
+  }).catch(function(){ if(voiceWanted) voicePollTimer=setTimeout(voicePoll,700); });
 }
 function voiceToggle(){ if(voiceWanted) voiceStop(); else voiceStart(); }
 
 $('btnvoice').addEventListener('click',voiceToggle);
-$('voiceopen').addEventListener('click',function(ev){
-  ev.stopPropagation();
-  fetch('/open-browser',{cache:'no-store'}).then(function(r){return r.text();})
-    .then(function(t){ toast(t); })
-    .catch(function(){ toast('打开浏览器失败',true); });
-});
 
 /* ===== 报警：板子没有蜂鸣器，声音和红闪都由电脑这边发出 ===== */
 var ac=null,lastSiren=0,prevAlert=0;
@@ -905,6 +868,142 @@ def fetch_board(path, timeout=6):
     return body, int((time.time() - t0) * 1000)
 
 
+# ===== 语音：把 control/voice_daemon.py 当子进程管起来 =====
+VOICE = {'proc': None, 'logfh': None}
+VOICE_LOG = '/tmp/pycar_voice.log'
+VOICE_QUEUE = []
+
+
+def project_root():
+    """项目根目录（这个脚本可能被复制到 /tmp 运行，不能只看 __file__）"""
+    env = os.environ.get('CAR_PROJECT')
+    if env and os.path.isdir(env):
+        return env
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        with open(os.path.join(here, 'project.txt'), encoding='utf-8') as f:
+            p = f.read().strip()
+        if p and os.path.isdir(p):
+            return p
+    except Exception:
+        pass
+    return os.path.dirname(here)
+
+
+def voice_alive():
+    p = VOICE.get('proc')
+    return bool(p and p.poll() is None)
+
+
+def voice_log_tail(n=800):
+    try:
+        with open(VOICE_LOG, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - n))
+            return f.read().decode('utf-8', 'replace').strip()
+    except Exception:
+        return ''
+
+
+def voice_error():
+    """只把日志里像错误的那一行交回界面，正常退出（READY）不报错"""
+    for line in reversed(voice_log_tail().splitlines()):
+        s = line.strip()
+        if s.startswith(('ERROR ', 'MODEL_MISSING', 'VOSK_MISSING')) or 'Error' in s:
+            return s[:220]
+    return ''
+
+
+VOICE_RUNTIME = '/tmp/pycar_ui'
+VOICE_PIDFILE = '/tmp/pycar_voice.pid'
+
+
+def kill_stale_voice():
+    """代理重启后，上一轮拉起的守护进程还活着并占着麦克风。
+    它不在 VOICE['proc'] 里，直接再起一个会抢不到麦克风，所以先按 pidfile 清理。
+    先确认命令行里确实是 voice_daemon.py，避免 PID 复用误杀别的进程。"""
+    try:
+        with open(VOICE_PIDFILE) as f:
+            pid = int(f.read().strip())
+    except Exception:
+        return
+    if pid <= 0:
+        return
+    if VOICE.get('proc') and VOICE['proc'].pid == pid:
+        return
+    try:
+        out = subprocess.run(['ps', '-p', str(pid), '-o', 'command='],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=2).stdout.decode('utf-8', 'replace')
+    except Exception:
+        return
+    if 'voice_daemon.py' not in out:
+        return
+    try:
+        os.kill(pid, 15)
+        time.sleep(0.4)
+    except Exception:
+        pass
+
+
+def voice_start():
+    if voice_alive():
+        return {'ok': True, 'msg': '已在倾听'}
+    kill_stale_voice()
+    # 预览进程受 macOS 沙盒限制读不了 Documents，运行时副本统一放在 /tmp/pycar_ui
+    script = os.path.join(VOICE_RUNTIME, 'voice_daemon.py')
+    if not os.path.exists(script):
+        script = os.path.join(project_root(), 'control', 'voice_daemon.py')
+    if not os.path.exists(script):
+        return {'ok': False, 'msg': '找不到 voice_daemon.py，请先运行 tools/serve.sh'}
+    model = os.path.join(VOICE_RUNTIME, 'models', 'vosk-model-small-cn-0.22')
+    if not os.path.isdir(model):
+        model = os.path.join(project_root(), 'models', 'vosk-model-small-cn-0.22')
+    if not os.path.isdir(model):
+        return {'ok': False, 'msg': '缺少语音模型，请运行 tools/serve.sh 下载'}
+
+    env = dict(os.environ)
+    libs = os.path.join(VOICE_RUNTIME, 'pylibs')
+    if os.path.isdir(libs):
+        env['PYTHONPATH'] = libs + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+
+    cmd = [sys.executable, script, '--url', 'http://127.0.0.1:%d' % PORT, '--model', model]
+    try:
+        fh = open(VOICE_LOG, 'wb')
+        VOICE['logfh'] = fh
+        VOICE['proc'] = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, env=env)
+    except Exception as exc:
+        return {'ok': False, 'msg': '启动失败：%s' % exc}
+    return {'ok': True, 'msg': '正在启动麦克风'}
+
+
+def voice_stop():
+    p = VOICE.get('proc')
+    if p and p.poll() is None:
+        try:
+            p.terminate()
+            p.wait(timeout=2)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+    VOICE['proc'] = None
+    if VOICE.get('logfh'):
+        try:
+            VOICE['logfh'].close()
+        except Exception:
+            pass
+        VOICE['logfh'] = None
+    try:
+        os.remove(VOICE_PIDFILE)
+    except Exception:
+        pass
+    del VOICE_QUEUE[:]
+    return {'ok': True, 'msg': '已关闭语音'}
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.0'
 
@@ -940,16 +1039,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 data = {'online': False, 'err': str(exc)}
             self._send(200, json.dumps(data), 'application/json; charset=utf-8')
             return
-        if path == '/open-browser':
-            # 内嵌浏览器拿不到麦克风时，用系统浏览器打开同一个页面
-            url = 'http://localhost:%d/' % PORT
-            try:
-                subprocess.Popen(['open', '-a', 'Google Chrome', url])
-                msg = '已在 Chrome 打开，允许麦克风后点「语音」'
-            except Exception:
-                subprocess.Popen(['open', url])
-                msg = '已在默认浏览器打开，允许麦克风后点「语音」'
-            self._send(200, msg, 'text/plain; charset=utf-8')
+        # /voice/* 语音识别（本地进程，不经浏览器麦克风）
+        if path == '/voice/start':
+            self._send(200, json.dumps(voice_start()), 'application/json; charset=utf-8')
+            return
+        if path == '/voice/stop':
+            self._send(200, json.dumps(voice_stop()), 'application/json; charset=utf-8')
+            return
+        if path == '/voice/ping':
+            self._send(200, 'pong', 'text/plain; charset=utf-8')
+            return
+        if path == '/voice/text':
+            query = self.path.split('?', 1)[1] if '?' in self.path else ''
+            t = urllib.parse.parse_qs(query).get('t', [''])[0].strip()
+            if t:
+                VOICE_QUEUE.append(t)
+                print('voice:', t)
+            self._send(200, 'ok', 'text/plain; charset=utf-8')
+            return
+        if path == '/voice/events':
+            texts = VOICE_QUEUE[:]
+            del VOICE_QUEUE[:]
+            data = {'alive': voice_alive(), 'texts': texts}
+            if not data['alive']:
+                err = voice_error()
+                if err:
+                    data['err'] = err
+            self._send(200, json.dumps(data), 'application/json; charset=utf-8')
             return
         # /m/ 持续运动  /c/ 定长脉冲  /g/ 档位  /t/ 开关  /v/ 车速档
         prefixes = ('/c/', '/m/', '/g/', '/t/', '/v/')
