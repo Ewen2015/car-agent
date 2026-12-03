@@ -635,6 +635,7 @@ button{display:flex;align-items:center;justify-content:center;background:#1d2933
 button:active{background:#2f7fd1;transform:scale(.95)}
 .stop{background:#3a1f24;font-size:15px}
 .light{background:#1f3a2b;font-size:15px}
+.turn{background:#1f2f3f;font-size:16px}
 #err{font-size:12px;color:#ff8a8a;height:14px;margin-top:12px}
 </style></head><body>
 <h1>pyCar 座舱</h1>
@@ -642,18 +643,22 @@ button:active{background:#2f7fd1;transform:scale(.95)}
 <div class="pad">
   <button data-c="none">·</button><button data-c="f">▲</button><button data-c="on" class="light">灯</button>
   <button data-c="l">◀</button><button data-c="none" class="stop">停</button><button data-c="r">▶</button>
-  <button data-c="none">·</button><button data-c="b">▼</button><button data-c="off" class="light">关灯</button>
+  <button data-u="1" class="turn">掉头</button><button data-c="b">▼</button><button data-c="off" class="light">关灯</button>
 </div>
 <div id="err"></div>
 <script>
 var last=document.getElementById('last'),err=document.getElementById('err');
+function send(u,txt){
+  last.textContent=txt;
+  fetch(u,{cache:'no-store'}).then(function(r){return r.text()})
+    .then(function(t){last.textContent=t;err.textContent='';})
+    .catch(function(){last.textContent='—';err.textContent='连接中断，检查小车电源和 WiFi';});
+}
+document.querySelectorAll('button[data-u]').forEach(function(b){
+  b.addEventListener('click',function(){ send('/u','掉头中…'); });
+});
 document.querySelectorAll('button[data-c]').forEach(function(b){
-  b.addEventListener('click',function(){
-    last.textContent='…';
-    fetch('/c/'+b.dataset.c,{cache:'no-store'}).then(function(r){return r.text()})
-      .then(function(t){last.textContent=t;err.textContent='';})
-      .catch(function(){last.textContent='—';err.textContent='连接中断，检查小车电源和 WiFi';});
-  });
+  b.addEventListener('click',function(){ send('/c/'+b.dataset.c,'…'); });
 });
 </script>
 </body></html>"""
