@@ -18,5 +18,6 @@ else
 fi
 
 "$MPREMOTE" connect "$PORT" cp "$ROOT/firmware/main.py" :main.py
-echo "main.py -> 板子"
+"$MPREMOTE" connect "$PORT" cp "$ROOT/firmware/page.html" :page.html
+echo "main.py + page.html -> 板子"
 echo "复位：$MPREMOTE connect $PORT exec 'import machine; machine.reset()'"

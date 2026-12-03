@@ -125,6 +125,9 @@ header{display:flex;align-items:center;justify-content:space-between;gap:14px;fl
 .tile.on b{color:#dce8f2}
 .tile.ap.on{border-color:#274a86;background:#0a1426}
 .tile.ap.on i{background:var(--ap);box-shadow:0 0 9px var(--ap)}
+.tile.alert{border-color:#5c2630;background:#1b0d11}
+.tile.alert i{background:var(--red);box-shadow:0 0 9px var(--red)}
+.tile.alert b{color:#ffd6da}
 .meta{margin-top:auto;font-size:10.5px;line-height:1.8;color:#4c5e6d;letter-spacing:.4px}
 .meta b{color:#8ba0b1;font-weight:500;font-variant-numeric:tabular-nums}
 
@@ -340,6 +343,12 @@ body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
         <div class="tile" data-t="sentry"><i></i><b>哨兵模式</b><kbd>G</kbd></div>
       </div>
 
+      <div class="card toggles">
+        <div class="tile" data-t="cliff"><i></i><b>桌边保护</b><kbd>C</kbd></div>
+        <div class="tile" data-t="ir"><i></i><b>红外急停</b><kbd>I</kbd></div>
+        <div class="tile" data-t="line"><i></i><b>巡线行驶</b><kbd>T</kbd></div>
+      </div>
+
       <div class="card meta" id="meta">正在读取车辆状态…</div>
     </div>
   </div>
@@ -356,6 +365,7 @@ body.hudon .stage{opacity:.05;pointer-events:none;transition:opacity .35s}
     <div class="keys">
       <b>W/S</b> 前进后退　<b>A/D</b> 转向　<b>Q/E</b> 斜向　<b>空格</b> 制动　<b>F</b> 远光<br>
       <b>P</b> 辅助驾驶　<b>O</b> 单踏板　<b>G</b> 哨兵　<b>1/2/3</b> 车速　<b>H</b> 抬头<br>
+      <b>C</b> 桌边保护　<b>I</b> 红外急停　<b>T</b> 巡线行驶<br>
       <b>V</b> 语音开关　语音指令：前进 / 停 / 左转 / 开灯 / 远光 / 鸣笛 / 辅助驾驶
     </div>
   </footer>
@@ -486,6 +496,9 @@ document.addEventListener('keydown',function(e){
   if(k==='p'){ e.preventDefault(); toggle('autopilot'); return; }
   if(k==='o'){ e.preventDefault(); toggle('onepedal'); return; }
   if(k==='g'){ e.preventDefault(); toggle('sentry'); return; }
+  if(k==='c'){ e.preventDefault(); toggle('cliff'); return; }
+  if(k==='i'){ e.preventDefault(); toggle('ir'); return; }
+  if(k==='t'){ e.preventDefault(); toggle('line'); return; }
   if(k==='1'||k==='2'||k==='3'){ e.preventDefault(); setMode(parseInt(k,10)); return; }
 });
 document.addEventListener('keyup',function(e){
@@ -696,22 +709,27 @@ $('hud').addEventListener('click',function(){ if(hudOn) toggleHud(); });
 function toggle(name){
   var el=document.querySelector('.tile[data-t="'+name+'"]');
   var on=!el.classList.contains('on');
-  fetch('/t/'+name+'/'+(on?1:0),{cache:'no-store'}).then(function(r){return r.text();})
-    .then(function(t){ el.classList.toggle('on',on); toast(t); })
-    .catch(function(){ toast('连不上小车',true); });
+  fetch('/t/'+name+'/'+(on?1:0),{cache:'no-store'}).then(function(r){return r.json();})
+    .then(function(d){
+      if(!d.ok){ toast(d.msg||'连不上小车',true); return; }
+      el.classList.toggle('on',on);
+      if(on && name==='line') toast('巡线已开：把车头放到线上');
+      else if(on && name==='cliff') toast('桌边保护已开：地面浅色时生效');
+      else toast(d.msg);
+    }).catch(function(){ toast('连不上小车',true); });
 }
 function setMode(m){
-  fetch('/v/'+m,{cache:'no-store'}).then(function(r){return r.text();})
-    .then(function(t){
+  fetch('/v/'+m,{cache:'no-store'}).then(function(r){return r.json();})
+    .then(function(d){
       document.querySelectorAll('#modes button').forEach(function(b){
         b.classList.toggle('on', parseInt(b.dataset.v,10)===m);
       });
-      toast(t);
+      toast(d.msg||'');
     }).catch(function(){ toast('连不上小车',true); });
 }
 function setGear(g){
-  fetch('/g/'+g,{cache:'no-store'}).then(function(r){return r.text();})
-    .then(function(t){ toast(t); }).catch(function(){ toast('连不上小车',true); });
+  fetch('/g/'+g,{cache:'no-store'}).then(function(r){return r.json();})
+    .then(function(d){ toast(d.msg||''); }).catch(function(){ toast('连不上小车',true); });
 }
 
 document.querySelectorAll('#gear button').forEach(function(b){
@@ -738,7 +756,7 @@ $('btnbeam').addEventListener('touchstart',function(e){ e.preventDefault(); setB
 $('btnbeam').addEventListener('touchend',function(e){ e.preventDefault(); setBeam(false); },{passive:false});
 
 /* ===== 状态轮询 ===== */
-var S={}, prevSpeed=0, prevDuty=0;
+var S={}, prevSpeed=0, prevDuty=0, prevCliff=false;
 var RING=282.7;
 
 function setOnline(ok){
@@ -833,6 +851,13 @@ function render(d){
   document.querySelector('.tile[data-t="autopilot"]').classList.toggle('on', ap);
   document.querySelector('.tile[data-t="onepedal"]').classList.toggle('on', !!d.onepedal);
   document.querySelector('.tile[data-t="sentry"]').classList.toggle('on', !!d.sentry);
+  document.querySelector('.tile[data-t="cliff"]').classList.toggle('on', !!d.cliffon);
+  document.querySelector('.tile[data-t="ir"]').classList.toggle('on', !!d.ir);
+  document.querySelector('.tile[data-t="line"]').classList.toggle('on', !!d.line);
+  // 桌边悬空：红色常亮 + 一次性告警
+  document.querySelector('.tile[data-t="cliff"]').classList.toggle('alert', !!d.cliff);
+  if(d.cliff && !prevCliff) toast('桌边悬空，已自动停车', true);
+  prevCliff=!!d.cliff;
 
   // 抬头显示补充
   $('hudgear').textContent = d.gear||'P';

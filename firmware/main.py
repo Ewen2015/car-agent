@@ -1,6 +1,7 @@
 # car-agent / pyCar 车载固件 v3 — Tesla 座舱
 # 板子连上路由器后跑一个迷你 HTTP 服务，手机/电脑浏览器打开板子的 IP 就能开车
-# 用法: mpremote connect /dev/cu.usbserial-0001 cp firmware/secrets.py firmware/main.py :
+# 用法: ./tools/flash.sh（main.py + page.html + secrets.py）
+# 板子自带的手机页面在 page.html（闪存文件，不占内存），改完要一起烧
 #
 # v3 在 v2 基础上加了「驾驶」这一层：
 #   - 档位 P/R/N/D（R 档时前进键=后退，和 Tesla 一样）
@@ -181,6 +182,36 @@ uturn_t = 0
 sentry_hits = 0
 sentry_cooldown = 0
 
+# ===== 安全/自主：桌边保护、红外急停、巡线 =====
+CLIFF_MS = 1500          # 「刚见过浅色地面」的有效期，防深色地面误判
+LINE_DUTY = 520          # 巡线基础占空比（>500 才走堵转保护）
+LINE_SIGN = 1            # 纠偏方向反了就改 -1
+cliff_on = cliff_lock = line_on = ir_on = False
+line_err = -9            # 巡线偏差 -2(左)..2(右)，-9 = 没在巡线
+ir_n = 0                 # 红外下降沿计数（中断里只加）
+ir_hit_ms = last_light_ms = last_cliff_ms = last_line = last_ir = 0
+cliff_cnt = line_lost = 0
+
+
+def ir_edge(p):
+    global ir_n
+    ir_n += 1
+
+
+try:
+    car.IR.irq(ir_edge, Pin.IRQ_FALLING)
+except Exception:
+    pass
+
+
+def apply_lr(dl, dr):
+    # 电机 1/4 在右、2/3 在左（由 l/r/fl/fr 的引脚组合反推）；逻辑前进 = 物理倒
+    pins = (car.M1_P, car.M1_N, car.M2_P, car.M2_N,
+            car.M3_P, car.M3_N, car.M4_P, car.M4_N)
+    for i in range(8):
+        pins[i].duty((dl if 1 <= (i >> 1) <= 2 else dr)
+                     if (i & 1) == INVERT_MOTORS else 0)
+
 # 反向档位：R 档时「前进键」就是后退，与真车一致
 GEAR_MAP_R = {'f': 'b', 'b': 'b'}
 
@@ -247,7 +278,7 @@ def release():
 def ramp_tick():
     """每 20ms 调一次：占空比按斜坡逼近目标值，速度才有推背感而不是开关感"""
     global cur_duty, moving, coasting, cur_dir
-    if not moving or cur_dir is None:
+    if line_on or not moving or cur_dir is None:
         return
     up = SPEED_MODES[speed_mode][1]
     down = SPEED_MODES[speed_mode][2]
@@ -439,7 +470,7 @@ def sentry_check():
 
 def hold(name):
     """持续运动指令：按键按下时调用，立刻返回，电机保持转动"""
-    global ncmd, blocked, auto_wait_dir, sentry, uturn_from
+    global ncmd, blocked, auto_wait_dir, sentry, uturn_from, line_on
     ncmd += 1
     uturn_from = None
     if name in ('on', 'off'):
@@ -466,10 +497,12 @@ def hold(name):
         # 紧急制动：单踏板模式下也是硬停
         blocked = False
         auto_wait_dir = None
+        line_on = False
         stop_moving()
         return '紧急制动'
     if name in DIRS:
         name = gear_dir(name)
+        line_on = False          # 手动开车 = 接管巡线
         if gear in ('P', 'N'):
             # 和真车一样：没挂行驶档不走，但自动帮你挂上（避免按了没反应）
             globals()['gear'] = 'D'   # P/N 时只自动挂 D：以前按一次后退就锁在 R，前进键也跟着倒车
@@ -485,15 +518,17 @@ def hold(name):
     # 停止 / 松手
     blocked = False
     auto_wait_dir = None
+    line_on = False
     return release()
 
 
 def cmd(name):
     """一次性脉冲指令（点按 / 网页上的链接用）"""
-    global ncmd, motor_ms
+    global ncmd, motor_ms, line_on
     ncmd += 1
     if name in DIRS:
         name = gear_dir(name)
+        line_on = False
         start_dir(name)
         motor_ms += MOVE_MS
         return NAMES[name]
@@ -513,15 +548,17 @@ def cmd(name):
         car.light_off()
         globals()['light_on'] = False
         return '远光关'
+    line_on = False
     stop_moving()
     return '停止'
 
 
 def set_gear(g):
-    global gear, blocked, auto_wait_dir, uturn_from
+    global gear, blocked, auto_wait_dir, uturn_from, line_on
     if g not in ('P', 'R', 'N', 'D'):
         return '档位无效'
     uturn_from = None
+    line_on = False
     gear = g
     if g in ('P', 'N'):
         stop_moving()
@@ -533,6 +570,31 @@ def set_gear(g):
 
 def set_toggle(name, val):
     global onepedal, autopilot, sentry, blocked, auto_wait_dir
+    global cliff_on, cliff_lock, ir_on, ir_n, line_on, line_err, last_light_ms, moving, cur_dir
+    if name == 'cliff':
+        cliff_on = bool(val)
+        cliff_lock = False
+        last_light_ms = time.ticks_ms()
+        if not cliff_on:
+            blocked = False
+        return '桌边保护 ' + ('开' if cliff_on else '关')
+    if name == 'ir':
+        ir_on = bool(val)
+        ir_n = 0
+        return '红外急停 ' + ('开' if ir_on else '关')
+    if name == 'line':
+        line_on = bool(val)
+        line_err = -9
+        if line_on:
+            globals()['gear'] = 'D'
+            blocked = False
+            auto_wait_dir = None
+            moving = True
+            cur_dir = 'f'
+            last_light_ms = time.ticks_ms()
+        else:
+            stop_moving()
+        return '巡线 ' + ('开' if line_on else '关')
     if name == 'onepedal':
         onepedal = bool(val)
         return '单踏板 ' + ('开' if onepedal else '关')
@@ -607,6 +669,11 @@ def board_status():
         'wait': 1 if auto_wait_dir is not None else 0,
         'uturn': 1 if uturn_from is not None else 0,
         'sentry': 1 if sentry else 0,
+        'cliff': 1 if cliff_lock else 0,
+        'cliffon': 1 if cliff_on else 0,
+        'ir': 1 if ir_on else 0,
+        'line': 1 if line_on else 0,
+        'lv': line_err,
         'loops': loop_n,
         'oled_ms': _oled_ms,
         'meas_ms': meas_ms,
@@ -618,50 +685,7 @@ def board_status():
     }
 
 
-HTML = """<!doctype html>
-<html lang="zh"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>pyCar 座舱</title>
-<style>
-*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-body{margin:0;background:#0a0d10;color:#e8eef5;font-family:-apple-system,sans-serif;
-     display:flex;flex-direction:column;align-items:center;min-height:100vh;justify-content:center}
-h1{font-size:20px;font-weight:600;margin:0 0 6px}
-#last{font-size:13px;color:#7fd1ff;margin-bottom:18px;height:16px}
-.pad{display:grid;grid-template-columns:repeat(3,86px);grid-template-rows:repeat(3,86px);gap:10px}
-button{display:flex;align-items:center;justify-content:center;background:#1d2933;border:0;
-  border-radius:20px;color:#e8eef5;font-size:30px;font-family:inherit;cursor:pointer;
-  user-select:none;transition:background .08s,transform .08s}
-button:active{background:#2f7fd1;transform:scale(.95)}
-.stop{background:#3a1f24;font-size:15px}
-.light{background:#1f3a2b;font-size:15px}
-.turn{background:#1f2f3f;font-size:16px}
-#err{font-size:12px;color:#ff8a8a;height:14px;margin-top:12px}
-</style></head><body>
-<h1>pyCar 座舱</h1>
-<div id="last">__LAST__</div>
-<div class="pad">
-  <button data-c="none">·</button><button data-c="f">▲</button><button data-c="on" class="light">灯</button>
-  <button data-c="l">◀</button><button data-c="none" class="stop">停</button><button data-c="r">▶</button>
-  <button data-u="1" class="turn">掉头</button><button data-c="b">▼</button><button data-c="off" class="light">关灯</button>
-</div>
-<div id="err"></div>
-<script>
-var last=document.getElementById('last'),err=document.getElementById('err');
-function send(u,txt){
-  last.textContent=txt;
-  fetch(u,{cache:'no-store'}).then(function(r){return r.text()})
-    .then(function(t){last.textContent=t;err.textContent='';})
-    .catch(function(){last.textContent='—';err.textContent='连接中断，检查小车电源和 WiFi';});
-}
-document.querySelectorAll('button[data-u]').forEach(function(b){
-  b.addEventListener('click',function(){ send('/u','掉头中…'); });
-});
-document.querySelectorAll('button[data-c]').forEach(function(b){
-  b.addEventListener('click',function(){ send('/c/'+b.dataset.c,'…'); });
-});
-</script>
-</body></html>"""
+
 
 
 def read_request(conn):
@@ -802,6 +826,66 @@ while True:
             uturn_from = None
             stop_moving()
 
+    # 桌边保护：五路同时失去反射（1.5s 内还见过浅色地面）→ 悬空，硬停并锁住
+    if cliff_on and not cliff_lock and moving and time.ticks_diff(now, last_cliff_ms) >= 25:
+        last_cliff_ms = now
+        if 1 in (car.T1(), car.T2(), car.T3(), car.T4(), car.T5()):
+            last_light_ms = now
+            cliff_cnt = 0
+        elif time.ticks_diff(now, last_light_ms) < CLIFF_MS:
+            cliff_cnt += 1
+            if cliff_cnt > 1:
+                cliff_lock = True
+                stop_moving()
+                alarm(2)
+                last = '桌边悬空，已停车'
+                show_line(last, 32)
+                print('cliff -> stop')
+
+    # 巡线：30ms 一片，按五路加权偏差做左右差速；丢线 600ms 就停
+    if line_on:
+        if not moving or gear in ('P', 'N'):
+            line_on = False
+        else:
+            last_keepalive = now
+            if auto_wait_dir is None and time.ticks_diff(now, last_line) >= 30:
+                last_line = now
+                s = (car.T1(), car.T2(), car.T3(), car.T4(), car.T5())
+                sm = c = 0
+                for i in range(5):
+                    if not s[i]:
+                        sm += i - 2
+                        c += 1
+                if c:
+                    line_err = sm / c
+                    line_lost = 0
+                    cur_duty = LINE_DUTY
+                    d = int(line_err * 130) * LINE_SIGN
+                    apply_lr(max(0, min(1023, LINE_DUTY + d)),
+                             max(0, min(1023, LINE_DUTY - d)))
+                else:
+                    line_lost += 1
+                    if line_lost > 20:
+                        line_on = False
+                        stop_moving()
+                        last = '巡线丢失，已停车'
+                        show_line(last, 32)
+
+    # 红外急停：NEC 一帧 30+ 个下降沿，100ms 里数到 8 个就算按下了遥控器
+    if ir_on and time.ticks_diff(now, last_ir) >= 100:
+        last_ir = now
+        n = ir_n
+        ir_n = 0
+        if n >= 8 and time.ticks_diff(now, ir_hit_ms) > 700:
+            ir_hit_ms = now
+            auto_wait_dir = None
+            stop_moving()
+            blocked = True
+            alarm(2)
+            last = '红外急停'
+            show_line(last, 32)
+            print('ir -> stop')
+
     # 油门斜坡（20ms 一档）
     if time.ticks_diff(now, last_ramp) >= 20:
         last_ramp = now
@@ -888,6 +972,7 @@ while True:
         print('hold', name, '->', last)
         reply(conn, '200 OK', 'text/plain; charset=utf-8', last)
     elif path.startswith('/u'):
+        line_on = False
         if gear in ('P', 'N'):
             globals()['gear'] = 'D'
         uturn_from = car_mod.count1
@@ -911,6 +996,13 @@ while True:
             last = '参数错误'
         reply(conn, '200 OK', 'text/plain; charset=utf-8', last)
     elif path == '/':
-        reply(conn, '200 OK', 'text/html; charset=utf-8', HTML.replace('__LAST__', last))
+        # 页面放在闪存里的 page.html，不常驻内存（ESP32 的堆很紧）
+        try:
+            f = open('page.html')
+            page = f.read()
+            f.close()
+        except Exception:
+            page = '<h1>pyCar</h1><p>缺少 page.html</p>'
+        reply(conn, '200 OK', 'text/html; charset=utf-8', page.replace('__LAST__', last))
     else:
         reply(conn, '404 Not Found', 'text/plain', 'not found')
